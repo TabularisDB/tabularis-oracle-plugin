@@ -542,6 +542,25 @@ fn real_debugger_stop_is_not_blocked_by_a_query_waiting_on_the_target_lock() {
     // Rolling back the target releases the lock, so the queued query completes.
     let query = plugin.reply(query);
     assert!(query.get("error").is_none(), "queued query failed: {query}");
+    let value: i64 = fixture
+        .connection
+        .query_row_as("SELECT n FROM DEBUG_LOCKS WHERE id = 1", &[])
+        .unwrap();
+    assert_eq!(value, 10, "only the queued update should be committed");
+    // Check Stop before EOF, while the ordinary SQL connection is still cached.
+    let debug_sessions: i64 = fixture
+        .admin
+        .query_row_as(
+            "SELECT COUNT(*) FROM v$session WHERE username=:1 AND client_identifier LIKE 'tabularis-debug:%'",
+            &[&fixture.user],
+        )
+        .unwrap();
+    assert_eq!(
+        debug_sessions, 0,
+        "Stop must release both debugger sessions"
+    );
+    // EOF also releases the cached SQL connection, leaving only the fixture.
+    plugin.eof();
     fixture.no_sessions("lock");
 }
 
