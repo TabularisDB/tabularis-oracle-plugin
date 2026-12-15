@@ -1,6 +1,6 @@
 {
   "name": "@tabularis/explain-oracle",
-  "version": "0.1.1",
+  "version": "0.1.4",
   "description": "Oracle Database execution-plan parser for Tabularis Visual EXPLAIN",
   "license": "Apache-2.0",
   "homepage": "https://github.com/TabularisDB/tabularis-oracle-plugin/tree/main/explain",
@@ -42,7 +42,7 @@
     "prepublishOnly": "pnpm run clean && pnpm run typecheck && pnpm run test"
   },
   "peerDependencies": {
-    "@tabularis/explain": "^0.2.0"
+    "@tabularis/explain": "^0.2.0 || ^0.3.0"
   },
   "devDependencies": {
     "@tabularis/explain": "file:tests/host",
