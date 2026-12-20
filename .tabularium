@@ -103,7 +103,10 @@
     "readonly": false,
     "supports_ssl": true,
     "sql_dialect": "oracle",
-    "explain": true
+    "explain": true,
+    "server_sessions": true,
+    "server_session_cancel": true,
+    "server_session_blocking_chains": true
   },
   "data_types": [
     {
