@@ -50,17 +50,19 @@ fn execute_query_impl(params: &Value) -> Result<Value, PluginError> {
     let prepared = prepare_statement(&query);
 
     if returns_rows(prepared) {
-        match (limit, is_wrappable(prepared)) {
-            (Some(size), true) => {
+        match limit {
+            Some(size) => {
                 let offset = offset_for(page, size);
-                // OFFSET/FETCH needs Oracle 12c+. Fetch one row beyond the
-                // page to learn whether more pages exist. Note: Oracle table
-                // aliases take no AS keyword.
-                let probe = size + 1;
-                let paged = format!(
-                    "SELECT * FROM ({prepared}) OFFSET {offset} ROWS FETCH NEXT {probe} ROWS ONLY"
-                );
-                let mut result = client.query(&paged, &[])?;
+                // Fetch one row beyond the page to learn whether more pages exist.
+                let probe = size.saturating_add(1);
+                let mut result = if is_wrappable(prepared) {
+                    client
+                        .dialect()
+                        .paginate(prepared, offset, probe)
+                        .execute(&client, prepared, offset, probe)?
+                } else {
+                    client.query_window(prepared, &[], offset, probe)?
+                };
                 let has_more = result.rows.len() as u64 > size;
                 if has_more {
                     result.rows.truncate(size as usize);
@@ -78,7 +80,7 @@ fn execute_query_impl(params: &Value) -> Result<Value, PluginError> {
                     },
                 }))
             }
-            _ => {
+            None => {
                 let result = client.query(prepared, &[])?;
                 Ok(json!({
                     "columns": result.columns,

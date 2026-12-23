@@ -7,6 +7,7 @@
 
 pub mod client;
 pub mod debugger;
+mod dialect;
 pub mod error;
 pub mod handlers;
 pub mod models;

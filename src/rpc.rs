@@ -25,6 +25,7 @@ pub fn handle_line(line: &str) -> Value {
         "test_connection" => handlers::query::test_connection(id, &params),
 
         // Metadata.
+        "get_connection_metadata" => handlers::metadata::get_connection_metadata(id, &params),
         "get_databases" => handlers::metadata::get_databases(id, &params),
         "get_schemas" => handlers::metadata::get_schemas(id, &params),
         "get_tables" => handlers::metadata::get_tables(id, &params),

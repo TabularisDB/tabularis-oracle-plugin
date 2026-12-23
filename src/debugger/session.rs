@@ -54,6 +54,10 @@ pub fn connect(params: &crate::models::ConnectionParams) -> Result<Connection> {
         params.password.as_deref().unwrap_or(""),
         crate::client::connect_string(params)?,
     )?;
+    let (version, _) = connection.server_version()?;
+    if !crate::dialect::for_version(version).supports_routine_debugging() {
+        return Err(invalid("Routine debugging is unavailable on Oracle 11g"));
+    }
     connection.set_autocommit(false);
     // Generous: DBMS_DEBUG.INITIALIZE and first calls are slow on cold databases.
     connection.set_call_timeout(Some(CALL_TIMEOUT))?;
