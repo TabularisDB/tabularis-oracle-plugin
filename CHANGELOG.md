@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- Oracle Database 11g Release 2 support. Routine debugging and identity columns
+  stay unavailable there.
+- Server sessions: list sessions, see which session blocks another, and
+  terminate a session. Cancelling a running statement needs Oracle 18c or
+  later. Reading the sessions requires access to `V$SESSION`.
+
+### Fixed
+
+- Statements that Oracle stores with compilation errors now report an error
+  instead of success.
+- Paging a query whose result has duplicate column names.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

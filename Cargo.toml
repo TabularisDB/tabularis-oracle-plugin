@@ -1,6 +1,6 @@
 [package]
 name = "oracle-plugin"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Tabularis driver plugin for Oracle Database (via ODPI-C / Oracle Instant Client)"
 license = "Apache-2.0"
