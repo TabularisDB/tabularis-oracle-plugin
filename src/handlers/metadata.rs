@@ -303,19 +303,37 @@ pub fn get_databases(id: Value, params: &Value) -> Value {
     })
 }
 
+pub(crate) fn apply_version_capability_overrides(
+    metadata: &mut Value,
+    server_major: i32,
+    supports_routine_debugging: bool,
+    params: &Value,
+) {
+    // `ALTER SYSTEM CANCEL SQL` was introduced in Oracle 18c.
+    if server_major < 18 {
+        metadata["capabilities"]["server_session_cancel"] = json!(false);
+    }
+    if !supports_routine_debugging
+        && params["supported_capability_overrides"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field == "routine_debug"))
+    {
+        metadata["capabilities"]["routine_debug"] = json!(false);
+    }
+}
+
 pub fn get_connection_metadata(id: Value, params: &Value) -> Value {
     respond(
         id,
         connect(params).and_then(|client| {
             let dialect = client.dialect();
             let mut metadata = dialect.connection_metadata()?;
-            if !dialect.supports_routine_debugging()
-                && params["supported_capability_overrides"]
-                    .as_array()
-                    .is_some_and(|fields| fields.iter().any(|field| field == "routine_debug"))
-            {
-                metadata["capabilities"]["routine_debug"] = json!(false);
-            }
+            apply_version_capability_overrides(
+                &mut metadata,
+                client.server_major(),
+                dialect.supports_routine_debugging(),
+                params,
+            );
             Ok(metadata)
         }),
     )

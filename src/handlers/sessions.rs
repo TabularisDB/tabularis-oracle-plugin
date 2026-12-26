@@ -73,6 +73,7 @@ JOIN V$SESSION b ON b.SID = w.BLOCKING_SESSION \
 WHERE w.TYPE = 'USER' \
   AND w.BLOCKING_SESSION IS NOT NULL \
   AND w.BLOCKING_SESSION <> w.SID \
+  AND (w.BLOCKING_INSTANCE IS NULL OR w.BLOCKING_INSTANCE = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE'))) \
 ORDER BY w.SID ASC, b.SID ASC";
 
 pub fn list_server_sessions(id: Value, params: &Value) -> Value {
@@ -121,6 +122,11 @@ fn cancel_server_session_impl(params: &Value) -> Result<Value, PluginError> {
     let raw_id = req_str_any(params, &["session_id", "sessionId"])?;
     let (sid, serial) = parse_oracle_session_id(&raw_id)?;
     let client = connect(params)?;
+    if !client.supports_sql_cancel() {
+        return Err(PluginError::unsupported(
+            "ALTER SYSTEM CANCEL SQL requires Oracle Database 18c or newer",
+        ));
+    }
     client.execute(&build_cancel_sql(sid, serial), &[])?;
     Ok(Value::Null)
 }
@@ -129,8 +135,13 @@ fn terminate_server_session_impl(params: &Value) -> Result<Value, PluginError> {
     let raw_id = req_str_any(params, &["session_id", "sessionId"])?;
     let (sid, serial) = parse_oracle_session_id(&raw_id)?;
     let client = connect(params)?;
-    client.execute(&build_terminate_sql(sid, serial), &[])?;
-    Ok(Value::Null)
+    match client.execute(&build_terminate_sql(sid, serial), &[]) {
+        Ok(_) => Ok(Value::Null),
+        // Killing an active session (e.g. executing PL/SQL) returns ORA-00031
+        // even though Oracle accepted the kill and is terminating the session.
+        Err(err) if is_session_marked_for_kill_error(&err.message) => Ok(Value::Null),
+        Err(err) => Err(err),
+    }
 }
 
 fn list_server_session_waits_impl(params: &Value) -> Result<Value, PluginError> {
@@ -197,6 +208,10 @@ pub(crate) fn build_terminate_sql(sid: u64, serial: u64) -> String {
 
 pub(crate) fn is_privilege_or_missing_view_error(message: &str) -> bool {
     message.contains("ORA-00942") || message.contains("ORA-01031")
+}
+
+pub(crate) fn is_session_marked_for_kill_error(message: &str) -> bool {
+    message.contains("ORA-00031")
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -431,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_oracle_privilege_errors() {
+    fn detects_oracle_privilege_and_marked_for_kill_errors() {
         assert!(is_privilege_or_missing_view_error(
             "oracle error: ORA-00942: table or view does not exist"
         ));
@@ -441,6 +456,57 @@ mod tests {
         assert!(!is_privilege_or_missing_view_error(
             "oracle error: ORA-12541: TNS:no listener"
         ));
+        assert!(is_session_marked_for_kill_error(
+            "oracle error: ORA-00031: session marked for kill"
+        ));
+        assert!(!is_session_marked_for_kill_error(
+            "oracle error: ORA-00030: User session ID does not exist."
+        ));
+    }
+
+    #[test]
+    fn waits_sql_guards_against_cross_instance_rac_sid_collisions() {
+        assert!(LIST_SESSION_WAITS_SQL.contains("w.BLOCKING_INSTANCE"));
+        assert!(LIST_SESSION_WAITS_SQL.contains("SYS_CONTEXT('USERENV', 'INSTANCE')"));
+    }
+
+    #[test]
+    fn connection_metadata_disables_sql_cancel_before_oracle_18c() {
+        use crate::dialect::for_version;
+        use crate::handlers::metadata::apply_version_capability_overrides;
+        use oracle::Version;
+
+        for major in [11, 12] {
+            let dialect = for_version(Version::new(major, 2, 0, 0, 0));
+            let mut metadata = dialect.connection_metadata().unwrap();
+            apply_version_capability_overrides(
+                &mut metadata,
+                major,
+                dialect.supports_routine_debugging(),
+                &json!({}),
+            );
+            assert_eq!(
+                metadata["capabilities"]["server_session_cancel"],
+                json!(false),
+                "expected server_session_cancel=false on Oracle {major}"
+            );
+        }
+
+        for major in [18, 19, 26] {
+            let dialect = for_version(Version::new(major, 0, 0, 0, 0));
+            let mut metadata = dialect.connection_metadata().unwrap();
+            apply_version_capability_overrides(
+                &mut metadata,
+                major,
+                dialect.supports_routine_debugging(),
+                &json!({}),
+            );
+            assert_eq!(
+                metadata,
+                json!({}),
+                "expected no metadata override on Oracle {major}"
+            );
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ struct CachedConn {
     key: String,
     conn: Connection,
     dialect: &'static dyn OracleDialect,
+    server_major: i32,
 }
 
 /// The plugin serves one Tabularis connection per process, so one slot is
@@ -64,6 +65,7 @@ pub struct Client {
     key: String,
     conn: Option<Connection>,
     dialect: &'static dyn OracleDialect,
+    server_major: i32,
 }
 
 impl Drop for Client {
@@ -74,6 +76,7 @@ impl Drop for Client {
                     key: self.key.clone(),
                     conn,
                     dialect: self.dialect,
+                    server_major: self.server_major,
                 });
             }
         }
@@ -97,6 +100,7 @@ impl Client {
                         key,
                         conn: Some(cached.conn),
                         dialect: cached.dialect,
+                        server_major: cached.server_major,
                     });
                 }
             }
@@ -110,17 +114,28 @@ impl Client {
             }
         })?;
         let (version, _) = conn.server_version()?;
+        let server_major = version.major();
         let dialect = dialect::for_version(version);
         conn.set_autocommit(true);
         Ok(Client {
             key,
             conn: Some(conn),
             dialect,
+            server_major,
         })
     }
 
     pub(crate) fn dialect(&self) -> &dyn OracleDialect {
         self.dialect
+    }
+
+    pub(crate) fn server_major(&self) -> i32 {
+        self.server_major
+    }
+
+    /// `ALTER SYSTEM CANCEL SQL` was introduced in Oracle Database 18c.
+    pub(crate) fn supports_sql_cancel(&self) -> bool {
+        self.server_major >= 18
     }
 
     fn conn(&self) -> &Connection {

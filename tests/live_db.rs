@@ -148,6 +148,7 @@ fn metadata_query_and_crud_round_trip() {
     );
     if major < 12 {
         assert_eq!(metadata["capabilities"]["auto_increment_keyword"], "");
+        assert_eq!(metadata["capabilities"]["server_session_cancel"], false);
         assert!(metadata["capabilities"].get("routine_debug").is_none());
         assert_eq!(negotiated_metadata["capabilities"]["routine_debug"], false);
         let types = metadata["data_types"].as_array().unwrap();
@@ -156,6 +157,11 @@ fn metadata_query_and_crud_round_trip() {
             .iter()
             .all(|ty| ty["name"] != "JSON" && ty["supports_auto_increment"] == false));
         assert_eq!(identity_sql["error"]["code"], -32602);
+    } else if major < 18 {
+        assert_eq!(
+            metadata,
+            json!({ "capabilities": { "server_session_cancel": false } })
+        );
     } else {
         assert_eq!(metadata, json!({}));
         assert_eq!(negotiated_metadata, metadata);
@@ -457,4 +463,154 @@ fn metadata_query_and_crud_round_trip() {
     p.exec("DROP FUNCTION TABULARIS_LIVE_FN");
     p.exec("DROP TABLE TABULARIS_LIVE_ITEMS PURGE");
     p.exec("DROP TABLE TABULARIS_LIVE PURGE");
+}
+
+#[test]
+fn server_sessions_waits_cancel_and_terminate() {
+    use std::time::{Duration, Instant};
+
+    let Some(mut p) = Plugin::start() else {
+        eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle server sessions test");
+        return;
+    };
+
+    if let Ok(dir) = std::env::var("ORACLE_CLIENT_LIB_DIR") {
+        oracle_plugin::settings::apply(&json!({ "client_lib_dir": dir }));
+    }
+
+    let host = p.conn["host"].as_str().unwrap();
+    let port = p.conn["port"].as_u64().unwrap();
+    let service = p.conn["database"].as_str().unwrap();
+    let user = p.conn["username"].as_str().unwrap().to_string();
+    let password = p.conn["password"].as_str().unwrap().to_string();
+    let connect_str = format!("{host}:{port}/{service}");
+
+    let table = format!("TABULARIS_SESS_{}", std::process::id());
+    let _ = p.call_raw(
+        "execute_query",
+        json!({ "query": format!("DROP TABLE {table} PURGE"), "params": p.conn }),
+    );
+    p.exec(&format!(
+        "CREATE TABLE {table} (ID NUMBER PRIMARY KEY, VAL NUMBER NOT NULL)"
+    ));
+    p.exec(&format!("INSERT INTO {table} (ID, VAL) VALUES (1, 0)"));
+
+    let version_res = p.call(
+        "execute_query",
+        json!({ "query": "SELECT version FROM product_component_version WHERE product LIKE 'Oracle%Database%'" }),
+    );
+    let major: u32 = version_res["rows"][0][0]
+        .as_str()
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Open a holder connection (autocommit off) and lock row 1.
+    let holder =
+        oracle::Connection::connect(&user, &password, &connect_str).expect("holder connect");
+    let holder_id: String = holder
+        .query_row_as(
+            "SELECT SID || ',' || SERIAL# FROM V$SESSION WHERE SID = TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))",
+            &[],
+        )
+        .expect("holder session id");
+    holder
+        .execute(&format!("UPDATE {table} SET VAL = 1 WHERE ID = 1"), &[])
+        .expect("holder row lock");
+
+    // Open a waiter connection on a background thread blocked on row 1.
+    let waiter =
+        oracle::Connection::connect(&user, &password, &connect_str).expect("waiter connect");
+    let waiter_id: String = waiter
+        .query_row_as(
+            "SELECT SID || ',' || SERIAL# FROM V$SESSION WHERE SID = TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))",
+            &[],
+        )
+        .expect("waiter session id");
+    let waiter_sql = format!("UPDATE {table} SET VAL = 2 WHERE ID = 1");
+    let waiter_handle = std::thread::spawn(move || waiter.execute(&waiter_sql, &[]).map(|_| ()));
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Poll until the blocking wait edge (waiter -> holder) is reported.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let waits_resp = p.call("list_server_session_waits", json!({}));
+            assert_eq!(waits_resp["status"], json!("available"), "{waits_resp}");
+            let has_edge = waits_resp["waits"].as_array().unwrap().iter().any(|w| {
+                w["waiting_session_id"] == json!(waiter_id)
+                    && w["blocking_session_id"] == json!(holder_id)
+            });
+            if has_edge {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for edge {waiter_id} -> {holder_id}; got {waits_resp}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Verify list_server_sessions includes holder (inactive, command/query null),
+        // waiter (active/waiting), and the plugin's own session (is_current: true).
+        let sessions = p.call("list_server_sessions", json!({}));
+        let list = sessions.as_array().expect("sessions array");
+        assert!(
+            list.iter().any(|s| s["is_current"] == json!(true)),
+            "expected plugin's own session to be marked is_current"
+        );
+        let holder_row = list
+            .iter()
+            .find(|s| s["id"] == json!(holder_id))
+            .unwrap_or_else(|| panic!("holder {holder_id} missing from sessions"));
+        assert_eq!(holder_row["state"], json!("inactive"), "{holder_row}");
+        assert!(holder_row["command"].is_null(), "{holder_row}");
+        assert!(holder_row["query"].is_null(), "{holder_row}");
+
+        let waiter_row = list
+            .iter()
+            .find(|s| s["id"] == json!(waiter_id))
+            .unwrap_or_else(|| panic!("waiter {waiter_id} missing from sessions"));
+        assert!(
+            waiter_row["query"]
+                .as_str()
+                .is_some_and(|q| q.contains(&table)),
+            "expected waiter query to reference {table}: {waiter_row}"
+        );
+
+        // Cancel works on Oracle 18c+; earlier versions advertise server_session_cancel=false
+        // and return -32601 unsupported.
+        if major >= 18 {
+            assert_eq!(
+                p.call("cancel_server_session", json!({ "session_id": waiter_id })),
+                Value::Null
+            );
+        } else {
+            let mut cancel_params = json!({ "session_id": waiter_id });
+            cancel_params["params"] = p.conn.clone();
+            let err = p.call_raw("cancel_server_session", cancel_params);
+            assert_eq!(err["error"]["code"], -32601, "{err}");
+        }
+
+        // Terminate the holder session (succeeds even when Oracle returns ORA-00031).
+        assert_eq!(
+            p.call(
+                "terminate_server_session",
+                json!({ "session_id": holder_id })
+            ),
+            Value::Null
+        );
+    }));
+
+    drop(holder);
+    let _ = waiter_handle.join();
+    let _ = p.call_raw(
+        "execute_query",
+        json!({ "query": format!("DROP TABLE {table} PURGE"), "params": p.conn }),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }
