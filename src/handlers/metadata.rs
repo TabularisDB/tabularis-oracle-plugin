@@ -90,14 +90,8 @@ fn pk_columns(
 /// Columns for one table or a whole schema, grouped by table name. The JSON
 /// shape matches the host's `TableColumn` struct.
 ///
-/// `identity_column` only exists on Oracle 12c+; on older servers the query
-/// is retried without it (every column then reports non-identity).
-fn columns_query(with_identity: bool, filter_table: bool) -> String {
-    let identity_expr = if with_identity {
-        "c.identity_column"
-    } else {
-        "'NO'"
-    };
+/// The dialect supplies the identity expression for this server.
+fn columns_query(identity_expr: &str, filter_table: bool) -> String {
     let table_filter = if filter_table {
         " AND c.table_name = :2"
     } else {
@@ -169,9 +163,10 @@ fn columns_grouped(
         Some(t) => vec![json!(owner), json!(t)],
         None => vec![json!(owner)],
     };
-    let result = client
-        .query(&columns_query(true, table.is_some()), &args)
-        .or_else(|_| client.query(&columns_query(false, table.is_some()), &args))?;
+    let result = client.query(
+        &columns_query(client.dialect().identity_column(), table.is_some()),
+        &args,
+    )?;
 
     let pks = pk_columns(client, owner, table)?;
     Ok(column_metadata(&result.rows, &pks))
@@ -306,6 +301,24 @@ pub fn get_databases(id: Value, params: &Value) -> Value {
             Ok(json!([name]))
         })
     })
+}
+
+pub fn get_connection_metadata(id: Value, params: &Value) -> Value {
+    respond(
+        id,
+        connect(params).and_then(|client| {
+            let dialect = client.dialect();
+            let mut metadata = dialect.connection_metadata()?;
+            if !dialect.supports_routine_debugging()
+                && params["supported_capability_overrides"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|field| field == "routine_debug"))
+            {
+                metadata["capabilities"]["routine_debug"] = json!(false);
+            }
+            Ok(metadata)
+        }),
+    )
 }
 
 pub fn get_schemas(id: Value, params: &Value) -> Value {
@@ -444,7 +457,7 @@ pub fn get_routine_parameters(id: Value, params: &Value) -> Value {
             let r = c.query(
                 "SELECT argument_name, data_type, in_out, position FROM all_arguments \
                  WHERE owner = :1 AND object_name = :2 \
-                   AND package_name IS NULL AND argument_name IS NOT NULL \
+                   AND package_name IS NULL AND argument_name IS NOT NULL AND data_level = 0 \
                  ORDER BY sequence",
                 &[json!(owner), json!(routine)],
             )?;
@@ -657,11 +670,11 @@ mod tests {
         assert!(TABLES_QUERY.contains("tc.table_name = t.table_name"));
         assert!(TABLES_QUERY.contains("WHERE t.owner = :1"));
 
-        // Single-table, bulk-schema, and pre-12c identity fallback paths all
-        // use the same owner-qualified comment join.
+        // Single-table and bulk-schema queries use the same owner-qualified
+        // comment join for either identity expression.
         for filter_table in [true, false] {
-            for with_identity in [true, false] {
-                let query = columns_query(with_identity, filter_table);
+            for identity_expr in ["c.identity_column", "'NO'"] {
+                let query = columns_query(identity_expr, filter_table);
                 assert!(query.contains("LEFT JOIN all_col_comments cc"));
                 assert!(query.contains("cc.owner = c.owner"));
                 assert!(query.contains("cc.table_name = c.table_name"));

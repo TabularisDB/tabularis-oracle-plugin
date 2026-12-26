@@ -25,7 +25,7 @@
 
 An [Oracle Database](https://www.oracle.com/database/) plugin for [Tabularis](https://github.com/TabularisDB/tabularis), the lightweight database management tool.
 
-The plugin connects Tabularis to Oracle Database 12c and newer, including Oracle Database Free/XE, Autonomous Database and Amazon RDS for Oracle. It provides multi-schema browsing, query execution, row editing, DDL, views, routines, table and column comments and Visual EXPLAIN with runtime statistics through a JSON-RPC 2.0 over stdio interface. It is written in Rust on top of [ODPI-C] via the [`oracle`] crate.
+The plugin connects Tabularis to Oracle Database 11g Release 2 and to Oracle Database 12c and newer, including Oracle Database Free/XE, Autonomous Database and Amazon RDS for Oracle. It provides multi-schema browsing, query execution, row editing, DDL, views, routines, table and column comments and Visual EXPLAIN with runtime statistics through a JSON-RPC 2.0 over stdio interface. It is written in Rust on top of [ODPI-C] via the [`oracle`] crate.
 
 > **Requires Tabularis v0.25.0 or later**, the first release that exposes
 > table and column comments from plugins. Raw plugin EXPLAIN output and
@@ -54,10 +54,10 @@ The plugin connects Tabularis to Oracle Database 12c and newer, including Oracle
 
 ## Features
 
-- Oracle 12c+ through ODPI-C: EZConnect, `tcps://` (Autonomous Database), full connect descriptors and TNS aliases
+- Oracle 11gR2 and 12c+ through ODPI-C: EZConnect, `tcps://` (Autonomous Database), full connect descriptors and TNS aliases
 - Multi-schema browsing through the `ALL_*` catalog views: tables, columns, identity columns, primary and foreign keys, indexes, views, functions and procedures
 - Table and column comments (`COMMENT ON ...`) surfaced in the schema dialog
-- Query execution with `OFFSET/FETCH` pagination, PL/SQL blocks, exact `NUMBER` handling and native `JSON` columns
+- Query execution with pagination, PL/SQL blocks, exact `NUMBER` handling and native `JSON` columns (21c+)
 - Insert, update and delete with bound values and composite primary keys
 - Table, column, index, foreign-key and view DDL
 - Visual EXPLAIN from `PLAN_TABLE`, plus EXPLAIN ANALYZE with per-operation runtime statistics from `V$SQL_PLAN_STATISTICS_ALL`
@@ -142,11 +142,11 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | Area | Status |
 | --- | --- |
 | `test_connection`, `ping` (native OCI ping) | ✅ |
-| Schemas, tables and columns with comments, primary keys and identity columns | ✅ |
+| Schemas, tables and columns with comments, primary keys and identity columns (identity columns require 12c+) | ✅ |
 | Indexes and foreign keys | ✅ |
 | Views: list, definition, columns, create/replace/drop | ✅ |
 | Stored procedures and functions: list, parameters, source | ✅ |
-| Query execution with `OFFSET/FETCH` pagination (12c+) | ✅ |
+| Query execution with pagination (`ROWNUM` on 11gR2, `OFFSET/FETCH` on 12c+) | ✅ |
 | PL/SQL blocks (`BEGIN ... END;`, `CREATE PROCEDURE`, ...) | ✅ |
 | Insert / update / delete rows (bound parameters, composite keys) | ✅ |
 | Schema snapshot and batch columns/foreign keys (ER diagram) | ✅ |
@@ -161,12 +161,13 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 - `NUMBER` values are fetched as text and re-parsed: integers stay exact (beyond-i64 integers are returned as strings instead of losing precision), decimals become JSON numbers.
 - `RAW` and `BLOB` values are returned base64-encoded; `CLOB`/`LONG` as text.
 - Native `JSON` columns (21c+) are fetched as text: rust-oracle cannot create fetch buffers for the JSON type, so queries that hit one are transparently retried with the JSON columns wrapped in `JSON_SERIALIZE(... RETURNING CLOB)` (column list discovered server-side through `DBMS_SQL.DESCRIBE_COLUMNS2`).
-- The session is cached inside the plugin process and reused across calls (guarded by an OCI ping), because opening an Oracle session is expensive.
+- The session and its SQL dialect are selected when the plugin connects, then reused across calls (guarded by an OCI ping).
 - Trailing semicolons are stripped from plain SQL (OCI rejects them) but kept for PL/SQL blocks, which need them.
 
 ## Known Limitations
 
 - The Oracle Instant Client must be installed separately; its license does not allow bundling it in the plugin archive.
+- Oracle 11gR2 support was verified on 11.2.0.3.0 with Oracle Instant Client 19.33 on Linux x86-64. Use a client version compatible with your server. Native identity columns and the routine debugger are unavailable on 11gR2.
 - Triggers, routine editing and database-user management are not implemented yet.
 - EXPLAIN ANALYZE requires read access to dynamic performance views.
 

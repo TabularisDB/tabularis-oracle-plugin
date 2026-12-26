@@ -15,6 +15,7 @@ use oracle::sql_type::{OracleType, ToSql};
 use oracle::{Connection, Row};
 use serde_json::{json, Value};
 
+use crate::dialect::{self, OracleDialect};
 use crate::error::PluginError;
 use crate::models::ConnectionParams;
 use crate::utils::json_columns::{
@@ -28,9 +29,31 @@ pub struct QueryResult {
     pub affected: u64,
 }
 
+enum QueryFailure {
+    Open(oracle::Error),
+    Fetch(oracle::Error),
+}
+
+impl QueryFailure {
+    fn error(&self) -> &oracle::Error {
+        match self {
+            Self::Open(error) | Self::Fetch(error) => error,
+        }
+    }
+}
+
+impl From<QueryFailure> for PluginError {
+    fn from(failure: QueryFailure) -> Self {
+        match failure {
+            QueryFailure::Open(error) | QueryFailure::Fetch(error) => error.into(),
+        }
+    }
+}
+
 struct CachedConn {
     key: String,
     conn: Connection,
+    dialect: &'static dyn OracleDialect,
 }
 
 /// The plugin serves one Tabularis connection per process, so one slot is
@@ -40,6 +63,7 @@ static SLOT: Mutex<Option<CachedConn>> = Mutex::new(None);
 pub struct Client {
     key: String,
     conn: Option<Connection>,
+    dialect: &'static dyn OracleDialect,
 }
 
 impl Drop for Client {
@@ -49,6 +73,7 @@ impl Drop for Client {
                 *slot = Some(CachedConn {
                     key: self.key.clone(),
                     conn,
+                    dialect: self.dialect,
                 });
             }
         }
@@ -71,6 +96,7 @@ impl Client {
                     return Ok(Client {
                         key,
                         conn: Some(cached.conn),
+                        dialect: cached.dialect,
                     });
                 }
             }
@@ -83,11 +109,18 @@ impl Client {
                 message: format!("cannot connect to '{target}': {}", base.message),
             }
         })?;
+        let (version, _) = conn.server_version()?;
+        let dialect = dialect::for_version(version);
         conn.set_autocommit(true);
         Ok(Client {
             key,
             conn: Some(conn),
+            dialect,
         })
+    }
+
+    pub(crate) fn dialect(&self) -> &dyn OracleDialect {
+        self.dialect
     }
 
     fn conn(&self) -> &Connection {
@@ -103,13 +136,44 @@ impl Client {
     /// `utils::json_columns`). Any other failure — including a failure of the
     /// recovery itself — surfaces the original error.
     pub fn query(&self, sql: &str, args: &[Value]) -> Result<QueryResult, PluginError> {
-        match self.query_inner(sql, args) {
-            Err(err) if is_unsupported_json_error(&err.message) => {
+        self.query_window(sql, args, 0, u64::MAX)
+    }
+
+    /// Fetch one window from the original cursor when the statement cannot be
+    /// wrapped for server-side pagination.
+    pub(crate) fn query_window(
+        &self,
+        sql: &str,
+        args: &[Value],
+        offset: u64,
+        fetch: u64,
+    ) -> Result<QueryResult, PluginError> {
+        Ok(self.query_with_json_recovery(sql, args, offset, fetch)?)
+    }
+
+    /// An inline view requires unambiguous column names. A failed open can
+    /// fall back to the original cursor, which can return both columns.
+    pub(crate) fn try_wrapped_page(&self, sql: &str) -> Result<Option<QueryResult>, PluginError> {
+        match self.query_with_json_recovery(sql, &[], 0, u64::MAX) {
+            Ok(result) => Ok(Some(result)),
+            Err(QueryFailure::Open(error)) if error.oci_code() == Some(918) => Ok(None),
+            Err(failure) => Err(failure.into()),
+        }
+    }
+
+    fn query_with_json_recovery(
+        &self,
+        sql: &str,
+        args: &[Value],
+        offset: u64,
+        fetch: u64,
+    ) -> Result<QueryResult, QueryFailure> {
+        match self.query_inner(sql, args, offset, fetch) {
+            Err(err) if is_unsupported_json_error(&err.error().to_string()) => {
                 match self.json_safe_rewrite(sql) {
-                    Ok(Some(rewritten)) => match self.query_inner(&rewritten, args) {
-                        Ok(result) => Ok(result),
-                        Err(_) => Err(err),
-                    },
+                    Ok(Some(rewritten)) => self
+                        .query_inner(&rewritten, args, offset, fetch)
+                        .map_err(|_| err),
                     _ => Err(err),
                 }
             }
@@ -124,15 +188,25 @@ impl Client {
         stmt.execute(&[&sql.to_string(), &OracleType::Varchar2(32767)])?;
         let buf: String = stmt.bind_value(2)?;
         Ok(json_safe_projection(&parse_describe(&buf))
-            .map(|projection| format!("SELECT {projection} FROM ({sql})")))
+            .map(|projection| format!("SELECT {projection} FROM ({sql}\n)")))
     }
 
-    fn query_inner(&self, sql: &str, args: &[Value]) -> Result<QueryResult, PluginError> {
+    fn query_inner(
+        &self,
+        sql: &str,
+        args: &[Value],
+        mut offset: u64,
+        fetch: u64,
+    ) -> Result<QueryResult, QueryFailure> {
         let binds = to_binds(args);
         let bind_refs: Vec<&dyn ToSql> = binds.iter().map(|b| b.as_ref()).collect();
 
-        let mut stmt = self.conn().statement(sql).build()?;
-        let rows = stmt.query(&bind_refs)?;
+        let mut stmt = self
+            .conn()
+            .statement(sql)
+            .build()
+            .map_err(QueryFailure::Open)?;
+        let mut rows = stmt.query(&bind_refs).map_err(QueryFailure::Open)?;
 
         let column_types: Vec<(String, OracleType)> = rows
             .column_info()
@@ -142,8 +216,14 @@ impl Client {
         let columns: Vec<String> = column_types.iter().map(|(n, _)| n.clone()).collect();
 
         let mut out_rows = Vec::new();
-        for row_result in rows {
-            let row = row_result?;
+        while (out_rows.len() as u64) < fetch {
+            let Some(row) = rows.next().transpose().map_err(QueryFailure::Fetch)? else {
+                break;
+            };
+            if offset > 0 {
+                offset -= 1;
+                continue;
+            }
             let mut cells = Vec::with_capacity(column_types.len());
             for (i, (_, oracle_type)) in column_types.iter().enumerate() {
                 cells.push(fetch_cell(&row, i, oracle_type));
@@ -189,8 +269,18 @@ impl Client {
         let binds = to_binds(args);
         let bind_refs: Vec<&dyn ToSql> = binds.iter().map(|b| b.as_ref()).collect();
 
-        let mut stmt = self.conn().statement(sql).build()?;
+        let conn = self.conn();
+        let mut stmt = conn.statement(sql).build()?;
         stmt.execute(&bind_refs)?;
+        // OCI reports compilation errors as a warning after storing the invalid object.
+        if let Some(warning) = conn
+            .last_warning()
+            .filter(|warning| warning.oci_code() == Some(24344))
+        {
+            return Err(PluginError::internal(format!(
+                "Oracle stored the object with compilation errors ({warning}). See USER_ERRORS or ALL_ERRORS for the compilation diagnostics."
+            )));
+        }
         Ok(stmt.row_count()?)
     }
 
