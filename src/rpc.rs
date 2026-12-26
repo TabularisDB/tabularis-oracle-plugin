@@ -51,6 +51,12 @@ pub fn handle_line(line: &str) -> Value {
         "execute_query" => handlers::query::execute_query(id, &params),
         "explain_query" => handlers::explain::explain_query(id, &params),
 
+        // Server sessions.
+        "list_server_sessions" => handlers::sessions::list_server_sessions(id, &params),
+        "cancel_server_session" => handlers::sessions::cancel_server_session(id, &params),
+        "terminate_server_session" => handlers::sessions::terminate_server_session(id, &params),
+        "list_server_session_waits" => handlers::sessions::list_server_session_waits(id, &params),
+
         // CRUD.
         "insert_record" => handlers::crud::insert_record(id, &params),
         "update_record" => handlers::crud::update_record(id, &params),
