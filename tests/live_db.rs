@@ -84,6 +84,17 @@ impl Plugin {
         response["result"].clone()
     }
 
+    fn current_schema(&mut self) -> String {
+        let result = self.call(
+            "execute_query",
+            json!({ "query": "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL" }),
+        );
+        result["rows"][0][0]
+            .as_str()
+            .expect("current Oracle schema")
+            .to_owned()
+    }
+
     fn exec(&mut self, sql: &str) {
         self.call("execute_query", json!({ "query": sql }));
     }
@@ -110,7 +121,7 @@ fn metadata_query_and_crud_round_trip() {
         eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle test");
         return;
     };
-    let schema = p.conn["username"].as_str().unwrap().to_ascii_uppercase();
+    let schema = p.current_schema();
 
     assert_eq!(
         p.call("test_connection", json!({})),
@@ -621,7 +632,7 @@ fn trigger_round_trip() {
         eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle trigger test");
         return;
     };
-    let schema = p.conn["username"].as_str().unwrap().to_owned();
+    let schema = p.current_schema();
     let target = |name: &str| json!({"schema": schema, "trigger_name": name, "table_name": ""});
     let save = |sql: &str| json!({"schema": schema, "trigger_sql": sql});
     let list = || json!({"schema": schema});
