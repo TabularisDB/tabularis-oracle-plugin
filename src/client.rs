@@ -288,15 +288,18 @@ impl Client {
         let mut stmt = conn.statement(sql).build()?;
         stmt.execute(&bind_refs)?;
         // OCI reports compilation errors as a warning after storing the invalid object.
-        if let Some(warning) = conn
-            .last_warning()
-            .filter(|warning| warning.oci_code() == Some(24344))
-        {
+        if let Some(warning) = self.compilation_warning() {
             return Err(PluginError::internal(format!(
                 "Oracle stored the object with compilation errors ({warning}). See USER_ERRORS or ALL_ERRORS for the compilation diagnostics."
             )));
         }
         Ok(stmt.row_count()?)
+    }
+
+    pub(crate) fn compilation_warning(&self) -> Option<oracle::Error> {
+        self.conn()
+            .last_warning()
+            .filter(|warning| warning.oci_code() == Some(24344))
     }
 
     /// Cheap connectivity check used by `test_connection` and `ping`.

@@ -6,6 +6,7 @@ pub mod explain;
 pub mod metadata;
 pub mod query;
 pub mod sessions;
+pub mod triggers;
 
 use serde_json::Value;
 

@@ -86,6 +86,7 @@
     "schemas": true,
     "views": true,
     "routines": true,
+    "triggers": true,
     "routine_debug": 1,
     "file_based": false,
     "folder_based": false,
