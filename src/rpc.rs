@@ -65,6 +65,10 @@ pub fn handle_request(request: &Value, execution: &Execution) -> Value {
 
         // Query execution.
         "execute_query" => handlers::query::execute_query(id, &params, execution),
+        "execute_query_batch" => handlers::query::execute_query_batch(id, &params, execution),
+        "get_session_state" => handlers::query::session_state(id, &params),
+        "commit_session" => handlers::query::end_transaction(id, &params, true),
+        "rollback_session" => handlers::query::end_transaction(id, &params, false),
         "release_session" => handlers::query::release_session(id, &params),
         "explain_query" => handlers::explain::explain_query(id, &params),
 
@@ -130,6 +134,30 @@ mod tests {
         let resp = handle_line(r#"{"jsonrpc":"2.0","method":"initialize","params":{},"id":1}"#);
         assert_eq!(resp["result"], Value::Null);
         assert_eq!(resp["id"], 1);
+    }
+
+    #[test]
+    fn manual_commit_requires_a_session_before_connecting() {
+        for method in ["execute_query", "execute_query_batch"] {
+            let response = handle_line(&json!({
+                "id":1, "method":method, "params":{"manual_commit":true,"query":"SELECT 1 FROM dual","queries":["SELECT 1 FROM dual"]}
+            }).to_string());
+            assert_eq!(response["error"]["code"], -32602);
+            assert!(response["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("session_id"));
+        }
+    }
+
+    #[test]
+    fn unknown_session_has_no_transaction() {
+        for method in ["get_session_state", "commit_session", "rollback_session"] {
+            let response = handle_line(
+                &json!({"id":1, "method":method, "params":{"session_id":"unknown"}}).to_string(),
+            );
+            assert_eq!(response["result"], json!({"in_transaction":false}));
+        }
     }
 
     #[test]

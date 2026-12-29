@@ -51,15 +51,21 @@ impl Dispatcher {
     pub fn submit(&self, request: Value) -> Result<(), Value> {
         let params = &request["params"];
         let method = request["method"].as_str().unwrap_or_default();
+        let runs_sql = matches!(method, "execute_query" | "execute_query_batch");
         let session = match method {
-            "execute_query" | "release_session" => opt_str(params, "session_id"),
+            "execute_query"
+            | "execute_query_batch"
+            | "get_session_state"
+            | "commit_session"
+            | "rollback_session"
+            | "release_session" => opt_str(params, "session_id"),
             _ => None,
         };
         let lane = match session {
             Some(id) => Lane::Tab(id),
             None => Lane::Connection(Arc::new(ConnectionParams::from_value(inner_params(params)))),
         };
-        let timeout = if method == "execute_query" {
+        let timeout = if runs_sql {
             query::timeout(params).map_err(|error| {
                 rpc::error_response(request["id"].clone(), error.code, &error.message)
             })?
@@ -99,11 +105,13 @@ impl Dispatcher {
             return None;
         }
         let mut queue = self.queue.lock().unwrap();
-        if let Some(index) = queue
-            .pending
-            .iter()
-            .position(|job| job.request["id"] == *id && job.request["method"] == "execute_query")
-        {
+        if let Some(index) = queue.pending.iter().position(|job| {
+            job.request["id"] == *id
+                && matches!(
+                    job.request["method"].as_str(),
+                    Some("execute_query" | "execute_query_batch")
+                )
+        }) {
             queue.pending.remove(index);
             return Some(rpc::error_response(
                 id.clone(),
@@ -137,11 +145,11 @@ impl Dispatcher {
                         .position(|job| !queue.running.contains_key(&job.lane))
                     {
                         let job = queue.pending.remove(index).unwrap();
-                        let execution = Arc::new(Execution::default());
+                        let execution = Arc::new(Execution::new(job.timeout));
                         let running = Running {
                             id: job.request["id"].clone(),
                             execution: execution.clone(),
-                            deadline: job.timeout.map(|duration| Instant::now() + duration),
+                            deadline: execution.deadline(),
                         };
                         queue.running.insert(job.lane.clone(), running);
                         self.changed.notify_all();
@@ -179,6 +187,10 @@ impl Dispatcher {
             let mut wake = sweep;
             let mut expired = Vec::new();
             for running in queue.running.values_mut() {
+                if running.deadline.is_some_and(|deadline| deadline <= now) {
+                    // A batch may have started its next statement since the last wakeup.
+                    running.deadline = running.execution.deadline();
+                }
                 if let Some(deadline) = running.deadline {
                     if deadline <= now {
                         running.deadline = None;
