@@ -155,7 +155,7 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | Server sessions: list, terminate, blocking chains; cancel a running query (18c+) | ✅ |
 | PL/SQL debugger for procedures and functions (see [Native routine debugging](#native-routine-debugging)) | ✅ |
 | Editor Stop and query time limit (Oracle 11gR2 and newer) | ✅ |
-| Manual commit | Planned ([#40](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/40)) |
+| Manual commit in the SQL editor (Tabularis 0.38.0+) | ✅ |
 | Triggers (list, inspect, create, replace and drop) | ✅ |
 | PL/SQL packages, overloads and routine editing | ✅ |
 | Materialized views in their own section | Planned ([#43](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/43)) |
@@ -179,7 +179,8 @@ Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer i
 - Oracle 11gR2 support was verified on 11.2.0.3.0 with Oracle Instant Client 19.33 on Linux x86-64. Use a client version compatible with your server. Native identity columns and the routine debugger are unavailable on 11gR2.
 - Each editor tab has its own Oracle connection. Requests in a tab run in order. Up to four ordinary requests can run in parallel across tabs and connections. The plugin keeps up to 16 idle connections and closes them after five minutes of inactivity or when the tab is released.
 - Editor Stop and the connection's query timeout (`query_timeout_secs`, zero or omitted for no limit) send an OCI break to the running statement. This works independently of the 18c+ server session administration feature. Cancellation depends on Oracle Net delivering the break. With in-band breaks, Oracle can defer cancellation while waiting for a lock. If a proxy or container port forwarder drops urgent TCP data, check the [Oracle Net `DISABLE_OOB` setting](https://docs.oracle.com/en/database/oracle/oracle-database/19/netrf/parameters-for-the-sqlnet.ora.html) on the client and server.
-- Every statement is committed immediately.
+- Auto-commit is the default. In Manual commit, a tab keeps its own connection until Commit, Rollback or release. Closing a tab releases its connection and rolls back pending changes. The plugin checks transaction state with `SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID`, so the account needs access to that package. Oracle commits implicitly around DDL. A `COMMIT` inside PL/SQL also makes the changes permanent.
+- A batch runs in order on one connection and stops at the first error. Earlier successful statements remain in the transaction unless Oracle has already committed them.
 - Trigger edits use a single CREATE OR REPLACE statement. Oracle can store an invalid trigger and replace the previous definition even when compilation fails. The plugin reports the errors from ALL_ERRORS. An enabled invalid trigger can block the triggering statement until it is fixed or disabled. Reading the edit script requires access through DBMS_METADATA.
 - Package members appear as `PACKAGE.MEMBER` under procedures or functions, with a signature for each overload. Viewing a member shows the package specification and body. Editing uses the whole compilation unit because Oracle cannot drop a member independently. Edit scripts require access to `DBMS_METADATA`. Running PL/SQL through the editor requires a host that preserves the final semicolon.
 - Generated calls use typed variables for `OUT` and `IN OUT` parameters. Scalar outputs are shown through `DBMS_OUTPUT`. The output marker at the beginning of the generated block requests this behavior. Cursor and complex object outputs require a custom script.

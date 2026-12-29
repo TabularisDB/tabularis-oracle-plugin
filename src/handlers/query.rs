@@ -6,7 +6,7 @@
 //! `has_more` and truncate, leave `total_rows` unset (no COUNT round-trip).
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oracle::{sql_type::OracleType, Connection};
 use serde_json::{json, Value};
@@ -44,9 +44,23 @@ pub fn ping(id: Value, params: &Value) -> Value {
 pub struct Execution {
     cancelled: Arc<OnceLock<&'static str>>,
     connection: Mutex<Option<Arc<Connection>>>,
+    timeout: Option<Duration>,
+    deadline: Mutex<Option<Instant>>,
 }
 
 impl Execution {
+    pub fn new(timeout: Option<Duration>) -> Self {
+        Self {
+            timeout,
+            deadline: Mutex::new(timeout.map(|limit| Instant::now() + limit)),
+            ..Self::default()
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        *self.deadline.lock().unwrap()
+    }
+
     pub fn cancel(&self, reason: &'static str) {
         let connection = self.connection.lock().unwrap();
         if self.cancelled.set(reason).is_err() {
@@ -59,7 +73,7 @@ impl Execution {
         }
     }
 
-    fn run(&self, mut client: Client, params: &Value) -> Result<Value, PluginError> {
+    fn run(&self, client: &mut Client, params: &Value, query: &str) -> Result<Value, PluginError> {
         {
             let mut connection = self.connection.lock().unwrap();
             if let Some(&reason) = self.cancelled.get() {
@@ -68,7 +82,7 @@ impl Execution {
             *connection = Some(Arc::clone(client.conn()));
         }
         client.cancelled = Some(self.cancelled.clone());
-        let result = execute_query_impl(&client, params);
+        let result = execute_query_impl(client, params, query);
         *self.connection.lock().unwrap() = None;
         match (self.cancelled.get(), result) {
             (Some(reason), Err(error)) => Err(PluginError::internal(format!(
@@ -96,13 +110,102 @@ pub fn execute_query(id: Value, params: &Value, execution: &Execution) -> Value 
     respond(
         id,
         (|| {
-            if let Some(&reason) = execution.cancelled.get() {
-                return Err(PluginError::internal(reason));
+            let query = req_str(params, "query")?;
+            let mut client = execution.connect(params)?;
+            let result = execution.run(&mut client, params, &query);
+            if client.conn().autocommit() {
+                return result;
             }
-            let cp = ConnectionParams::from_value(inner_params(params));
-            let client = Client::for_session(cp, opt_str(params, "session_id"))?;
-            execution.run(client, params)
+            let in_transaction = client.in_transaction()?;
+            Ok(match result {
+                Ok(value) => json!({"result": value, "in_transaction": in_transaction}),
+                Err(error) => json!({"error": error.message, "in_transaction": in_transaction}),
+            })
         })(),
+    )
+}
+
+impl Execution {
+    fn connect(&self, params: &Value) -> Result<Client, PluginError> {
+        if let Some(&reason) = self.cancelled.get() {
+            return Err(PluginError::internal(reason));
+        }
+        let manual = match &params["manual_commit"] {
+            Value::Null => false,
+            Value::Bool(value) => *value,
+            _ => {
+                return Err(PluginError::invalid_params(
+                    "manual_commit must be a boolean",
+                ))
+            }
+        };
+        let cp = ConnectionParams::from_value(inner_params(params));
+        Client::for_session(cp, opt_str(params, "session_id"), manual)
+    }
+}
+
+pub fn execute_query_batch(id: Value, params: &Value, execution: &Execution) -> Value {
+    respond(
+        id,
+        (|| {
+            // Validate the entire input before the first statement can have effects.
+            let queries = params["queries"]
+                .as_array()
+                .ok_or_else(|| PluginError::invalid_params("Expected queries"))?;
+            let statements = queries
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|sql| !sql.is_empty())
+                        .ok_or_else(|| {
+                            PluginError::invalid_params("Expected a non-empty SQL statement")
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut client = execution.connect(params)?;
+            let mut results = Vec::with_capacity(statements.len());
+            for (index, sql) in statements.into_iter().enumerate() {
+                let start = Instant::now();
+                if index != 0 {
+                    *execution.deadline.lock().unwrap() =
+                        execution.timeout.map(|limit| start + limit);
+                }
+                let result = execution.run(&mut client, params, sql);
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                match result {
+                    Ok(value) => results.push(json!({"result":value, "execution_time_ms":elapsed})),
+                    Err(error) => {
+                        results.push(json!({"error":error.message, "execution_time_ms":elapsed}));
+                        break;
+                    }
+                }
+            }
+            if client.conn().autocommit() {
+                return Ok(Value::Array(results));
+            }
+            Ok(json!({"results": results, "in_transaction": client.in_transaction()?}))
+        })(),
+    )
+}
+
+pub fn session_state(id: Value, params: &Value) -> Value {
+    respond(
+        id,
+        req_str(params, "session_id").and_then(|session| {
+            Ok(json!({"in_transaction": crate::client::session_state(&session)?}))
+        }),
+    )
+}
+
+pub fn end_transaction(id: Value, params: &Value, commit: bool) -> Value {
+    respond(
+        id,
+        req_str(params, "session_id").and_then(|session| {
+            crate::client::end_transaction(&session, commit)?;
+            Ok(json!({"in_transaction": false}))
+        }),
     )
 }
 
@@ -116,8 +219,7 @@ pub fn release_session(id: Value, params: &Value) -> Value {
     )
 }
 
-fn execute_query_impl(client: &Client, params: &Value) -> Result<Value, PluginError> {
-    let query = req_str(params, "query")?;
+fn execute_query_impl(client: &Client, params: &Value, query: &str) -> Result<Value, PluginError> {
     // The host sends `limit`; the published guide called it `page_size`.
     let limit = params
         .get("limit")
@@ -126,7 +228,7 @@ fn execute_query_impl(client: &Client, params: &Value) -> Result<Value, PluginEr
         .filter(|l| *l > 0);
     let page = params.get("page").and_then(Value::as_u64).unwrap_or(1);
 
-    let prepared = prepare_statement(&query);
+    let prepared = prepare_statement(query);
 
     if prepared.starts_with(super::routines::OUTPUT_MARKER) && crate::utils::sql::is_plsql(prepared)
     {
@@ -219,7 +321,7 @@ fn execute_query_impl(client: &Client, params: &Value) -> Result<Value, PluginEr
 // setup, execution and readback on the same connection, even across errors.
 fn execute_with_output(client: &crate::client::Client, sql: &str) -> Result<Value, PluginError> {
     let conn = client.conn();
-    conn.execute("BEGIN SYS.DBMS_OUTPUT.ENABLE(1000000); END;", &[])?;
+    client.execute("BEGIN SYS.DBMS_OUTPUT.ENABLE(1000000); END;", &[])?;
     let result = (|| {
         let affected = client.execute(sql, &[])?;
         let mut read = conn
@@ -227,6 +329,7 @@ fn execute_with_output(client: &crate::client::Client, sql: &str) -> Result<Valu
             .build()?;
         let mut rows = Vec::new();
         loop {
+            client.check_cancelled()?;
             read.execute(&[&OracleType::Varchar2(32767), &OracleType::Number(10, 0)])?;
             if read.bind_value::<_, i32>(2)? != 0 {
                 break;

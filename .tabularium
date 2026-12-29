@@ -107,6 +107,7 @@
     "sql_dialect": "oracle",
     "explain": true,
     "query_timeout": true,
+    "manual_commit": true,
     "server_sessions": true,
     "server_session_cancel": true,
     "server_session_blocking_chains": true

@@ -1,13 +1,14 @@
 //! Oracle connections are checked out exclusively for the duration of a request.
 //! The cache holds only idle connections. Never hold its lock across OCI calls.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use oracle::sql_type::{OracleType, ToSql};
-use oracle::{Connection, Row};
+use oracle::{ConnStatus, Connection, Row};
 use serde_json::{json, Value};
 
 use crate::dialect::{self, OracleDialect};
@@ -24,7 +25,7 @@ pub struct QueryResult {
     pub affected: u64,
 }
 
-enum QueryFailure {
+pub(crate) enum QueryFailure {
     Open(oracle::Error),
     Fetch(oracle::Error),
     Cancelled,
@@ -58,11 +59,19 @@ struct Idle {
     since: Instant,
 }
 
-static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct Sessions {
+    idle: Vec<Idle>,
+    // A manual session must never be evicted to make room for an idle one.
+    manual: HashMap<String, CachedConn>,
+}
+
+static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Default::default);
 
 pub fn reap_idle() {
     let expired = {
-        let mut idle = IDLE.lock().unwrap();
+        let mut sessions = SESSIONS.lock().unwrap();
+        let idle = &mut sessions.idle;
         let count = idle
             .iter()
             .take_while(|entry| entry.since.elapsed() >= IDLE_TIMEOUT)
@@ -74,15 +83,80 @@ pub fn reap_idle() {
 
 pub(crate) fn release_session(id: &str) {
     // All operations on a tab, including release, are serialized by the dispatcher.
-    let mut idle = IDLE.lock().unwrap();
+    let mut sessions = SESSIONS.lock().unwrap();
+    let manual = sessions.manual.remove(id);
     let mut released = Vec::new();
-    for index in (0..idle.len()).rev() {
-        if idle[index].client.session.as_deref() == Some(id) {
-            released.push(idle.remove(index));
+    for index in (0..sessions.idle.len()).rev() {
+        if sessions.idle[index].client.session.as_deref() == Some(id) {
+            released.push(sessions.idle.remove(index));
         }
     }
-    drop(idle);
+    drop(sessions);
+    if let Some(client) = manual {
+        let _ = client.conn.rollback();
+    }
     drop(released);
+}
+
+fn manual_connection(id: &str) -> Option<Arc<Connection>> {
+    SESSIONS
+        .lock()
+        .unwrap()
+        .manual
+        .get(id)
+        .map(|client| client.conn.clone())
+}
+
+fn forget_manual(id: &str) {
+    let removed = SESSIONS.lock().unwrap().manual.remove(id);
+    drop(removed);
+}
+
+pub(crate) fn session_state(id: &str) -> Result<bool, PluginError> {
+    let Some(conn) = manual_connection(id) else {
+        return Ok(false);
+    };
+    let active = transaction_state(&conn)?;
+    if disconnected(&conn) {
+        forget_manual(id);
+    }
+    Ok(active)
+}
+
+pub(crate) fn end_transaction(id: &str, commit: bool) -> Result<(), PluginError> {
+    let Some(conn) = manual_connection(id) else {
+        return Ok(());
+    };
+    let outcome = if commit {
+        conn.commit()
+    } else {
+        conn.rollback()
+    };
+    if outcome.is_ok() || disconnected(&conn) {
+        forget_manual(id);
+    }
+    Ok(outcome?)
+}
+
+fn disconnected(conn: &Connection) -> bool {
+    matches!(
+        conn.status(),
+        Ok(ConnStatus::Closed | ConnStatus::NotConnected)
+    )
+}
+
+fn transaction_state(conn: &Connection) -> Result<bool, PluginError> {
+    // The default create_transaction argument is FALSE. This probe must not
+    // start a transaction, even on a session that has only run SELECTs.
+    let state = conn.query_row_as::<Option<String>>(
+        "SELECT SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID FROM dual",
+        &[],
+    );
+    match state {
+        Ok(id) => Ok(id.is_some()),
+        Err(_) if disconnected(conn) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct CachedConn {
@@ -103,33 +177,80 @@ impl Drop for Client {
         let Some(client) = self.cached.take() else {
             return;
         };
-        let mut idle = IDLE.lock().unwrap();
+        if !client.conn.autocommit() {
+            if disconnected(&client.conn) {
+                return;
+            }
+            let mut sessions = SESSIONS.lock().unwrap();
+            let id = client
+                .session
+                .clone()
+                .expect("manual connection requires a session");
+            let replaced = sessions.manual.insert(id, client);
+            drop(sessions);
+            drop(replaced);
+            return;
+        }
+        let mut sessions = SESSIONS.lock().unwrap();
+        let idle = &mut sessions.idle;
         let evicted = (idle.len() >= MAX_IDLE).then(|| idle.remove(0));
         idle.push(Idle {
             client,
             since: Instant::now(),
         });
-        drop(idle);
+        drop(sessions);
         drop(evicted);
     }
 }
 
 impl Client {
     pub fn connect(params: &ConnectionParams) -> Result<Self, PluginError> {
-        Self::for_session(params.clone(), None)
+        Self::for_session(params.clone(), None, false)
     }
 
     pub(crate) fn for_session(
         params: ConnectionParams,
         session: Option<String>,
+        manual: bool,
     ) -> Result<Self, PluginError> {
+        if manual && session.is_none() {
+            return Err(PluginError::invalid_params(
+                "Manual commit requires session_id",
+            ));
+        }
+        if let Some(id) = &session {
+            if manual {
+                let mut sessions = SESSIONS.lock().unwrap();
+                if let Some(client) = sessions.manual.get(id) {
+                    if client.params != params {
+                        return Err(PluginError::invalid_params(
+                            "End the manual session before changing connection",
+                        ));
+                    }
+                    return Ok(Self {
+                        cached: sessions.manual.remove(id),
+                        cancelled: None,
+                    });
+                }
+            } else {
+                // A tab may switch back to auto-commit after a SELECT, a DDL
+                // statement or a COMMIT typed in the editor.
+                if session_state(id)? {
+                    return Err(PluginError::invalid_params(
+                        "End the transaction before changing commit mode",
+                    ));
+                }
+                forget_manual(id);
+            }
+        }
         let cached = {
-            let mut idle = IDLE.lock().unwrap();
+            let mut sessions = SESSIONS.lock().unwrap();
+            let idle = &mut sessions.idle;
             idle.iter()
                 .position(|entry| entry.client.params == params && entry.client.session == session)
                 .map(|index| idle.remove(index))
         };
-        if let Some(entry) = cached {
+        if let Some(entry) = cached.filter(|_| !manual) {
             if entry.since.elapsed() < IDLE_TIMEOUT && entry.client.conn.ping().is_ok() {
                 return Ok(Self {
                     cached: Some(entry.client),
@@ -154,7 +275,16 @@ impl Client {
         let (version, _) = conn.server_version()?;
         let server_major = version.major();
         let dialect = dialect::for_version(version);
-        conn.set_autocommit(true);
+        conn.set_autocommit(!manual);
+        if manual {
+            // Check access to the state probe before any user SQL can change data.
+            transaction_state(&conn)?;
+            if disconnected(&conn) {
+                return Err(PluginError::internal(
+                    "Oracle connection lost before manual execution",
+                ));
+            }
+        }
         Ok(Self {
             cancelled: None,
             cached: Some(CachedConn {
@@ -167,9 +297,13 @@ impl Client {
         })
     }
 
+    pub(crate) fn in_transaction(&self) -> Result<bool, PluginError> {
+        transaction_state(self.conn())
+    }
+
     // A break can land between round trips. Do not start another OCI call
     // after cancellation, including pagination and JSON recovery retries.
-    fn check_cancelled(&self) -> Result<(), QueryFailure> {
+    pub(crate) fn check_cancelled(&self) -> Result<(), QueryFailure> {
         if self
             .cancelled
             .as_ref()

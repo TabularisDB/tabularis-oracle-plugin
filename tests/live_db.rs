@@ -660,6 +660,161 @@ fn server_sessions_waits_cancel_and_terminate() {
 }
 
 #[test]
+fn routine_management_round_trip() {
+    let Some(mut p) = Plugin::start() else { return };
+    let schema = p.current_schema();
+    let pkg = format!("TABULARIS_PKG_{}", std::process::id());
+    let spec = format!(
+        "CREATE OR REPLACE PACKAGE {pkg} AS
+        PROCEDURE run;
+        PROCEDURE run(v IN VARCHAR2, n OUT NUMBER);
+        FUNCTION f(v IN NUMBER) RETURN NUMBER;
+        FUNCTION f(v IN VARCHAR2) RETURN VARCHAR2;
+        PROCEDURE inc(v IN OUT NUMBER);
+    END;"
+    );
+    let body = format!(
+        "CREATE OR REPLACE PACKAGE BODY {pkg} AS
+        PROCEDURE run IS BEGIN NULL; END;
+        PROCEDURE run(v IN VARCHAR2, n OUT NUMBER) IS BEGIN n := LENGTH(v); END;
+        FUNCTION f(v IN NUMBER) RETURN NUMBER IS BEGIN RETURN v + 1; END;
+        FUNCTION f(v IN VARCHAR2) RETURN VARCHAR2 IS BEGIN RETURN v || '!'; END;
+        PROCEDURE inc(v IN OUT NUMBER) IS BEGIN v := v + 2; END;
+    END;"
+    );
+    p.exec(&spec);
+    p.exec(&body);
+    let list = p.call("get_routines", json!({"schema":schema}));
+    let members: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["name"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{pkg}."))
+        })
+        .collect();
+    assert_eq!(members.len(), 5);
+    let target = |member: &str, signature: &str| {
+        let name = format!("{pkg}.{member}");
+        let entry = members
+            .iter()
+            .find(|row| row["name"] == name && row["identity_args"] == signature)
+            .unwrap();
+        json!({"schema":schema,"routine_name":name,"identity_args":signature,"routine_type":entry["routine_type"]})
+    };
+    let no_args = target("RUN", "");
+    assert_eq!(p.call("get_routine_parameters", no_args.clone()), json!([]));
+    let out = target("RUN", "V IN VARCHAR2, N OUT NUMBER");
+    let args = p.call("get_routine_parameters", out.clone());
+    assert_eq!(names(&args), ["V", "N"]);
+    assert_eq!(args[1]["mode"], "OUT");
+    let source = p.call("get_routine_definition", out.clone());
+    assert!(source.as_str().unwrap().contains("PACKAGE BODY"));
+    let ddl = p.call("get_routine_edit_script", out.clone());
+    let scripts: Vec<_> = ddl.as_str().unwrap().split("\n/\n").collect();
+    assert_eq!(scripts.len(), 2);
+    for script in scripts {
+        assert!(script.starts_with("CREATE OR REPLACE"));
+        p.exec(script);
+    }
+    let run = |p: &mut Plugin, mut target: Value, args: Value| {
+        target["args"] = args;
+        let script = p.call("build_routine_call_sql", target);
+        p.call("execute_query", json!({"query":script}))["rows"].clone()
+    };
+    assert_eq!(run(&mut p, no_args, json!([])), json!([]));
+    let text = json!({"name":"V","mode":"IN","value":"O'Brien","is_raw":false});
+    let number = json!({"name":"V","mode":"IN","value":"5","is_raw":true});
+    assert_eq!(
+        run(&mut p, target("F", "V IN NUMBER"), json!([number])),
+        json!([[6]])
+    );
+    assert_eq!(
+        run(&mut p, target("F", "V IN VARCHAR2"), json!([text])),
+        json!([["O'Brien!"]])
+    );
+    assert_eq!(
+        run(
+            &mut p,
+            out.clone(),
+            json!([text,{"name":"N","mode":"OUT","value":null}])
+        ),
+        json!([["N: 7"]])
+    );
+    assert_eq!(
+        run(
+            &mut p,
+            target("INC", "V INOUT NUMBER"),
+            json!([{"name":"V","mode":"INOUT","value":"7","is_raw":true}])
+        ),
+        json!([["V: 9"]])
+    );
+    let mut call = out.clone();
+    call["args"] = json!([text, {"name":"N","mode":"OUT","value":null}]);
+    let script = p.call("build_routine_call_sql", call);
+    let table = format!("TABULARIS_OUT_{}", std::process::id());
+    p.exec(&format!("CREATE TABLE {table} (n NUMBER)"));
+    let batch = p.call(
+        "execute_query_batch",
+        json!({
+            "session_id":"routine", "manual_commit":true,
+            "queries":[format!("INSERT INTO {table} VALUES (1)"), script]
+        }),
+    );
+    assert_eq!(batch["results"][1]["result"]["rows"], json!([["N: 7"]]));
+    assert_eq!(batch["in_transaction"], true);
+    p.call("rollback_session", json!({"session_id":"routine"}));
+    assert_eq!(
+        p.call(
+            "execute_query",
+            json!({"query":format!("SELECT n FROM {table}")})
+        )["rows"],
+        json!([])
+    );
+    p.exec(&format!("DROP TABLE {table} PURGE"));
+
+    let mut drop = out;
+    drop["params"] = p.conn.clone();
+    let error = p.call_raw("drop_routine", drop);
+    assert!(error["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("package member"));
+    p.exec(&format!("DROP PACKAGE {pkg}"));
+}
+
+#[test]
+fn routine_templates_and_compiler_diagnostics() {
+    let Some(mut p) = Plugin::start() else { return };
+    let schema = p.current_schema();
+    for kind in ["FUNCTION", "PROCEDURE"] {
+        let name = format!("TABULARIS_{}_{:X}", &kind[..1], std::process::id());
+        let sql = p.call(
+            "routine_create_template",
+            json!({"schema":schema,"routine_type":kind}),
+        );
+        let script = sql.as_str().unwrap().replace(&format!("MY_{kind}"), &name);
+        p.exec(&script);
+        let target = json!({"schema":schema,"routine_type":kind,"routine_name":name});
+        let edit = p.call("get_routine_edit_script", target.clone());
+        p.exec(edit.as_str().unwrap());
+        assert_eq!(p.call("drop_routine", target), Value::Null);
+    }
+    let name = format!("TABULARIS_BAD_{}", std::process::id());
+    let bad = format!("CREATE OR REPLACE PROCEDURE {name} IS\nBEGIN\n  missing_routine;\nEND;");
+    let response = p.call_raw("execute_query", json!({"params":p.conn,"query":bad}));
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("3:") && message.contains("PLS-"),
+        "{message}"
+    );
+    p.exec(&format!("DROP PROCEDURE {name}"));
+}
+
+#[test]
 fn trigger_round_trip() {
     let Some(mut p) = Plugin::start() else {
         eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle trigger test");
@@ -863,132 +1018,82 @@ fn cancel_and_timeout_are_isolated_by_tab() {
 }
 
 #[test]
-fn routine_management_round_trip() {
+fn manual_commit_round_trip() {
     let Some(mut p) = Plugin::start() else { return };
-    let schema = p.current_schema();
-    let pkg = format!("TABULARIS_PKG_{}", std::process::id());
-    let spec = format!(
-        "CREATE OR REPLACE PACKAGE {pkg} AS
-        PROCEDURE run;
-        PROCEDURE run(v IN VARCHAR2, n OUT NUMBER);
-        FUNCTION f(v IN NUMBER) RETURN NUMBER;
-        FUNCTION f(v IN VARCHAR2) RETURN VARCHAR2;
-        PROCEDURE inc(v IN OUT NUMBER);
-    END;"
-    );
-    let body = format!(
-        "CREATE OR REPLACE PACKAGE BODY {pkg} AS
-        PROCEDURE run IS BEGIN NULL; END;
-        PROCEDURE run(v IN VARCHAR2, n OUT NUMBER) IS BEGIN n := LENGTH(v); END;
-        FUNCTION f(v IN NUMBER) RETURN NUMBER IS BEGIN RETURN v + 1; END;
-        FUNCTION f(v IN VARCHAR2) RETURN VARCHAR2 IS BEGIN RETURN v || '!'; END;
-        PROCEDURE inc(v IN OUT NUMBER) IS BEGIN v := v + 2; END;
-    END;"
-    );
-    p.exec(&spec);
-    p.exec(&body);
-    let list = p.call("get_routines", json!({"schema":schema}));
-    let members: Vec<_> = list
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| {
-            row["name"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("{pkg}."))
-        })
-        .collect();
-    assert_eq!(members.len(), 5);
-    let target = |member: &str, signature: &str| {
-        let name = format!("{pkg}.{member}");
-        let entry = members
-            .iter()
-            .find(|row| row["name"] == name && row["identity_args"] == signature)
-            .unwrap();
-        json!({"schema":schema,"routine_name":name,"identity_args":signature,"routine_type":entry["routine_type"]})
+    let table = format!("TABULARIS_TX_{}", std::process::id());
+    let insert = |n: i32| format!("INSERT INTO {table} VALUES ({n})");
+    let select = format!("SELECT n FROM {table} ORDER BY n");
+    let run = |p: &mut Plugin, tab: &str, sql: &str| {
+        p.call(
+            "execute_query",
+            json!({"session_id": tab, "query":sql, "manual_commit":true}),
+        )
     };
-    let no_args = target("RUN", "");
-    assert_eq!(p.call("get_routine_parameters", no_args.clone()), json!([]));
-    let out = target("RUN", "V IN VARCHAR2, N OUT NUMBER");
-    let args = p.call("get_routine_parameters", out.clone());
-    assert_eq!(names(&args), ["V", "N"]);
-    assert_eq!(args[1]["mode"], "OUT");
-    let source = p.call("get_routine_definition", out.clone());
-    assert!(source.as_str().unwrap().contains("PACKAGE BODY"));
-    let ddl = p.call("get_routine_edit_script", out.clone());
-    let scripts: Vec<_> = ddl.as_str().unwrap().split("\n/\n").collect();
-    assert_eq!(scripts.len(), 2);
-    for script in scripts {
-        assert!(script.starts_with("CREATE OR REPLACE"));
-        p.exec(script);
-    }
-    let run = |p: &mut Plugin, mut target: Value, args: Value| {
-        target["args"] = args;
-        let script = p.call("build_routine_call_sql", target);
-        p.call("execute_query", json!({"query":script}))["rows"].clone()
+    let session = |tab: &str| json!({"session_id":tab});
+    let state = |p: &mut Plugin, tab: &str| {
+        p.call("get_session_state", session(tab))["in_transaction"]
+            .as_bool()
+            .unwrap()
     };
-    assert_eq!(run(&mut p, no_args, json!([])), json!([]));
-    let text = json!({"name":"V","mode":"IN","value":"O'Brien","is_raw":false});
-    let number = json!({"name":"V","mode":"IN","value":"5","is_raw":true});
-    assert_eq!(
-        run(&mut p, target("F", "V IN NUMBER"), json!([number])),
-        json!([[6]])
+    let visible = |p: &mut Plugin| p.call("execute_query", json!({"query":select}))["rows"].clone();
+    p.exec(&format!("CREATE TABLE {table} (n NUMBER PRIMARY KEY)"));
+    assert!(!state(&mut p, "unknown"));
+    assert_eq!(run(&mut p, "a", &select)["in_transaction"], false);
+    assert_eq!(run(&mut p, "a", &insert(1))["in_transaction"], true);
+    assert!(state(&mut p, "a"));
+    assert_eq!(run(&mut p, "a", &select)["result"]["rows"], json!([[1]]));
+    assert_eq!(run(&mut p, "b", &select)["result"]["rows"], json!([]));
+    assert_eq!(visible(&mut p), json!([]));
+    assert_eq!(run(&mut p, "b", &insert(2))["in_transaction"], true);
+    let error = run(&mut p, "a", &insert(1));
+    assert!(
+        error["error"].as_str().unwrap().contains("ORA-00001"),
+        "{error}"
     );
+    assert_eq!(error["in_transaction"], true);
     assert_eq!(
-        run(&mut p, target("F", "V IN VARCHAR2"), json!([text])),
-        json!([["O'Brien!"]])
+        p.call("rollback_session", session("a"))["in_transaction"],
+        false
     );
+    assert!(state(&mut p, "b"));
     assert_eq!(
-        run(
-            &mut p,
-            out.clone(),
-            json!([text,{"name":"N","mode":"OUT","value":null}])
-        ),
-        json!([["N: 7"]])
+        p.call("commit_session", session("b"))["in_transaction"],
+        false
     );
-    assert_eq!(
-        run(
-            &mut p,
-            target("INC", "V INOUT NUMBER"),
-            json!([{"name":"V","mode":"INOUT","value":"7","is_raw":true}])
-        ),
-        json!([["V: 9"]])
-    );
-    let mut drop = out;
-    drop["params"] = p.conn.clone();
-    let error = p.call_raw("drop_routine", drop);
-    assert!(error["error"]["message"]
+    assert_eq!(visible(&mut p), json!([[2]]));
+
+    let batch = p.call("execute_query_batch", json!({
+        "session_id":"a", "manual_commit":true, "queries":[insert(3), select, insert(3), insert(4)]
+    }));
+    assert_eq!(batch["in_transaction"], true);
+    assert_eq!(batch["results"][1]["result"]["rows"], json!([[2], [3]]));
+    assert!(batch["results"][2]["error"]
         .as_str()
         .unwrap()
-        .contains("package member"));
-    p.exec(&format!("DROP PACKAGE {pkg}"));
-}
-
-#[test]
-fn routine_templates_and_compiler_diagnostics() {
-    let Some(mut p) = Plugin::start() else { return };
-    let schema = p.current_schema();
-    for kind in ["FUNCTION", "PROCEDURE"] {
-        let name = format!("TABULARIS_{}_{:X}", &kind[..1], std::process::id());
-        let sql = p.call(
-            "routine_create_template",
-            json!({"schema":schema,"routine_type":kind}),
-        );
-        let script = sql.as_str().unwrap().replace(&format!("MY_{kind}"), &name);
-        p.exec(&script);
-        let target = json!({"schema":schema,"routine_type":kind,"routine_name":name});
-        let edit = p.call("get_routine_edit_script", target.clone());
-        p.exec(edit.as_str().unwrap());
-        assert_eq!(p.call("drop_routine", target), Value::Null);
-    }
-    let name = format!("TABULARIS_BAD_{}", std::process::id());
-    let bad = format!("CREATE OR REPLACE PROCEDURE {name} IS\nBEGIN\n  missing_routine;\nEND;");
-    let response = p.call_raw("execute_query", json!({"params":p.conn,"query":bad}));
-    let message = response["error"]["message"].as_str().unwrap();
-    assert!(
-        message.contains("3:") && message.contains("PLS-"),
-        "{message}"
+        .contains("ORA-00001"));
+    assert_eq!(batch["results"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        run(&mut p, "a", "BEGIN COMMIT; END;")["in_transaction"],
+        false
     );
-    p.exec(&format!("DROP PROCEDURE {name}"));
+    assert_eq!(visible(&mut p), json!([[2], [3]]));
+    assert_eq!(run(&mut p, "a", &insert(4))["in_transaction"], true);
+    let ddl = format!("ALTER TABLE {table} ADD (note VARCHAR2(10))");
+    assert_eq!(run(&mut p, "a", &ddl)["in_transaction"], false);
+    assert_eq!(visible(&mut p), json!([[2], [3], [4]]));
+    let auto = p.call("execute_query", json!({"session_id":"a", "query":select}));
+    assert_eq!(auto["rows"], json!([[2], [3], [4]]));
+
+    let update = format!("UPDATE {table} SET n = 5 WHERE n = 4");
+    assert_eq!(run(&mut p, "a", &update)["in_transaction"], true);
+    let invalid = p.call_raw(
+        "execute_query",
+        json!({"params":p.conn, "session_id":"a", "query":update}),
+    );
+    assert!(invalid.get("error").is_some());
+    assert!(state(&mut p, "a"));
+    assert_eq!(p.call("release_session", session("a")), Value::Null);
+    assert!(!state(&mut p, "a"));
+    assert_eq!(visible(&mut p), json!([[2], [3], [4]]));
+    p.exec(&format!("DROP TABLE {table} PURGE"));
 }
