@@ -1,13 +1,8 @@
-//! Connection layer: build an Oracle connect string from the Tabularis
-//! connection form, keep the one session per plugin process alive across RPC
-//! calls, and expose a single `query`/`execute` surface for the handlers.
-//!
-//! Oracle sessions are expensive to open (typically 50–500 ms), and Tabularis
-//! reuses one plugin process per connection session, so a single-slot cache
-//! holds the last connection. Reuse is guarded by a cheap OCI `ping()`; a dead
-//! session is transparently replaced.
+//! Oracle connections are checked out exclusively for the duration of a request.
+//! The cache holds only idle connections. Never hold its lock across OCI calls.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -32,12 +27,14 @@ pub struct QueryResult {
 enum QueryFailure {
     Open(oracle::Error),
     Fetch(oracle::Error),
+    Cancelled,
 }
 
 impl QueryFailure {
-    fn error(&self) -> &oracle::Error {
+    fn unsupported_json(&self) -> bool {
         match self {
-            Self::Open(error) | Self::Fetch(error) => error,
+            Self::Open(error) | Self::Fetch(error) => is_unsupported_json_error(&error.to_string()),
+            Self::Cancelled => false,
         }
     }
 }
@@ -46,66 +43,107 @@ impl From<QueryFailure> for PluginError {
     fn from(failure: QueryFailure) -> Self {
         match failure {
             QueryFailure::Open(error) | QueryFailure::Fetch(error) => error.into(),
+            QueryFailure::Cancelled => {
+                PluginError::internal("Query interrupted between Oracle calls")
+            }
         }
     }
 }
 
+const MAX_IDLE: usize = 16;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct Idle {
+    client: CachedConn,
+    since: Instant,
+}
+
+static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+
+pub fn reap_idle() {
+    let expired = {
+        let mut idle = IDLE.lock().unwrap();
+        let count = idle
+            .iter()
+            .take_while(|entry| entry.since.elapsed() >= IDLE_TIMEOUT)
+            .count();
+        idle.drain(..count).collect::<Vec<_>>()
+    };
+    drop(expired);
+}
+
+pub(crate) fn release_session(id: &str) {
+    // All operations on a tab, including release, are serialized by the dispatcher.
+    let mut idle = IDLE.lock().unwrap();
+    let mut released = Vec::new();
+    for index in (0..idle.len()).rev() {
+        if idle[index].client.session.as_deref() == Some(id) {
+            released.push(idle.remove(index));
+        }
+    }
+    drop(idle);
+    drop(released);
+}
+
 struct CachedConn {
-    key: String,
-    conn: Connection,
+    params: ConnectionParams,
+    session: Option<String>,
+    conn: Arc<Connection>,
     dialect: &'static dyn OracleDialect,
     server_major: i32,
 }
 
-/// The plugin serves one Tabularis connection per process, so one slot is
-/// enough. Guarded by a mutex only because statics require it.
-static SLOT: Mutex<Option<CachedConn>> = Mutex::new(None);
-
 pub struct Client {
-    key: String,
-    conn: Option<Connection>,
-    dialect: &'static dyn OracleDialect,
-    server_major: i32,
+    cached: Option<CachedConn>,
+    pub(crate) cancelled: Option<Arc<OnceLock<&'static str>>>,
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            if let Ok(mut slot) = SLOT.lock() {
-                *slot = Some(CachedConn {
-                    key: self.key.clone(),
-                    conn,
-                    dialect: self.dialect,
-                    server_major: self.server_major,
-                });
-            }
-        }
+        let Some(client) = self.cached.take() else {
+            return;
+        };
+        let mut idle = IDLE.lock().unwrap();
+        let evicted = (idle.len() >= MAX_IDLE).then(|| idle.remove(0));
+        idle.push(Idle {
+            client,
+            since: Instant::now(),
+        });
+        drop(idle);
+        drop(evicted);
     }
 }
 
 impl Client {
     pub fn connect(params: &ConnectionParams) -> Result<Self, PluginError> {
+        Self::for_session(params.clone(), None)
+    }
+
+    pub(crate) fn for_session(
+        params: ConnectionParams,
+        session: Option<String>,
+    ) -> Result<Self, PluginError> {
+        let cached = {
+            let mut idle = IDLE.lock().unwrap();
+            idle.iter()
+                .position(|entry| entry.client.params == params && entry.client.session == session)
+                .map(|index| idle.remove(index))
+        };
+        if let Some(entry) = cached {
+            if entry.since.elapsed() < IDLE_TIMEOUT && entry.client.conn.ping().is_ok() {
+                return Ok(Self {
+                    cached: Some(entry.client),
+                    cancelled: None,
+                });
+            }
+        }
+
         let username = params
             .username
             .as_deref()
             .ok_or_else(|| PluginError::invalid_params("missing username"))?;
         let password = params.password.as_deref().unwrap_or("");
-        let target = connect_string(params)?;
-        let key = format!("{username}\u{1}{target}");
-
-        if let Ok(mut slot) = SLOT.lock() {
-            if let Some(cached) = slot.take() {
-                if cached.key == key && cached.conn.ping().is_ok() {
-                    return Ok(Client {
-                        key,
-                        conn: Some(cached.conn),
-                        dialect: cached.dialect,
-                        server_major: cached.server_major,
-                    });
-                }
-            }
-        }
-
+        let target = connect_string(&params)?;
         let mut conn = Connection::connect(username, password, &target).map_err(|e| {
             let base: PluginError = e.into();
             PluginError {
@@ -117,30 +155,50 @@ impl Client {
         let server_major = version.major();
         let dialect = dialect::for_version(version);
         conn.set_autocommit(true);
-        Ok(Client {
-            key,
-            conn: Some(conn),
-            dialect,
-            server_major,
+        Ok(Self {
+            cancelled: None,
+            cached: Some(CachedConn {
+                params,
+                session,
+                conn: Arc::new(conn),
+                dialect,
+                server_major,
+            }),
         })
     }
 
+    // A break can land between round trips. Do not start another OCI call
+    // after cancellation, including pagination and JSON recovery retries.
+    fn check_cancelled(&self) -> Result<(), QueryFailure> {
+        if self
+            .cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.get().is_some())
+        {
+            return Err(QueryFailure::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn cached(&self) -> &CachedConn {
+        self.cached.as_ref().expect("connection already released")
+    }
+
     pub(crate) fn dialect(&self) -> &dyn OracleDialect {
-        self.dialect
+        self.cached().dialect
     }
 
     pub(crate) fn server_major(&self) -> i32 {
-        self.server_major
+        self.cached().server_major
     }
 
     /// `ALTER SYSTEM CANCEL SQL` was introduced in Oracle Database 18c.
     pub(crate) fn supports_sql_cancel(&self) -> bool {
-        self.server_major >= 18
+        self.server_major() >= 18
     }
 
-    fn conn(&self) -> &Connection {
-        // `conn` is only None after Drop has run.
-        self.conn.as_ref().expect("connection already released")
+    pub(crate) fn conn(&self) -> &Arc<Connection> {
+        &self.cached().conn
     }
 
     /// Run a row-returning statement (SELECT / WITH).
@@ -184,14 +242,12 @@ impl Client {
         fetch: u64,
     ) -> Result<QueryResult, QueryFailure> {
         match self.query_inner(sql, args, offset, fetch) {
-            Err(err) if is_unsupported_json_error(&err.error().to_string()) => {
-                match self.json_safe_rewrite(sql) {
-                    Ok(Some(rewritten)) => self
-                        .query_inner(&rewritten, args, offset, fetch)
-                        .map_err(|_| err),
-                    _ => Err(err),
-                }
-            }
+            Err(err) if err.unsupported_json() => match self.json_safe_rewrite(sql) {
+                Ok(Some(rewritten)) => self
+                    .query_inner(&rewritten, args, offset, fetch)
+                    .map_err(|_| err),
+                _ => Err(err),
+            },
             other => other,
         }
     }
@@ -199,6 +255,7 @@ impl Client {
     /// Describe `sql` server-side and, when it selects JSON columns, return
     /// the equivalent query with those columns wrapped in `JSON_SERIALIZE`.
     fn json_safe_rewrite(&self, sql: &str) -> Result<Option<String>, PluginError> {
+        self.check_cancelled()?;
         let mut stmt = self.conn().statement(DESCRIBE_COLUMNS_BLOCK).build()?;
         stmt.execute(&[&sql.to_string(), &OracleType::Varchar2(32767)])?;
         let buf: String = stmt.bind_value(2)?;
@@ -221,6 +278,7 @@ impl Client {
             .statement(sql)
             .build()
             .map_err(QueryFailure::Open)?;
+        self.check_cancelled()?;
         let mut rows = stmt.query(&bind_refs).map_err(QueryFailure::Open)?;
 
         let column_types: Vec<(String, OracleType)> = rows
@@ -232,6 +290,7 @@ impl Client {
 
         let mut out_rows = Vec::new();
         while (out_rows.len() as u64) < fetch {
+            self.check_cancelled()?;
             let Some(row) = rows.next().transpose().map_err(QueryFailure::Fetch)? else {
                 break;
             };
@@ -286,6 +345,7 @@ impl Client {
 
         let conn = self.conn();
         let mut stmt = conn.statement(sql).build()?;
+        self.check_cancelled()?;
         stmt.execute(&bind_refs)?;
         // OCI reports compilation errors as a warning after storing the invalid object.
         if let Some(warning) = self.compilation_warning() {

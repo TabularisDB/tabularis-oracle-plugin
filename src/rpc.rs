@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::handlers;
+use crate::handlers::{self, query::Execution};
 
 /// Parse one JSON-RPC line and return the response value (serialised by the
 /// caller). Never panics — parse errors and handler failures become JSON-RPC
@@ -13,6 +13,10 @@ pub fn handle_line(line: &str) -> Value {
         Err(err) => return error_response(Value::Null, -32700, &format!("parse error: {err}")),
     };
 
+    handle_request(&request, &Execution::default())
+}
+
+pub fn handle_request(request: &Value, execution: &Execution) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     let params = request.get("params").cloned().unwrap_or(Value::Null);
@@ -54,7 +58,8 @@ pub fn handle_line(line: &str) -> Value {
         "drop_trigger" => handlers::triggers::drop_trigger(id, &params),
 
         // Query execution.
-        "execute_query" => handlers::query::execute_query(id, &params),
+        "execute_query" => handlers::query::execute_query(id, &params, execution),
+        "release_session" => handlers::query::release_session(id, &params),
         "explain_query" => handlers::explain::explain_query(id, &params),
 
         // Server sessions.
