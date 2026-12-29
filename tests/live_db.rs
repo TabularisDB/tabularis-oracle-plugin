@@ -861,3 +861,75 @@ fn cancel_and_timeout_are_isolated_by_tab() {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+#[test]
+fn materialized_view_round_trip() {
+    let Some(mut p) = Plugin::start() else { return };
+    let schema = p.current_schema();
+    let suffix = std::process::id();
+    let source = format!("TABULARIS_SRC_{suffix}");
+    let generated = format!("Mixed MV {suffix}");
+    let existing = format!("TABULARIS_PRE_{suffix}");
+    let target = |name: &str| json!({"schema":schema, "view_name":name});
+    let scope = || json!({"schema":schema});
+    p.exec(&format!("CREATE TABLE {source} (n NUMBER PRIMARY KEY)"));
+    p.exec(&format!("INSERT INTO {source} VALUES (1)"));
+    let select = format!("SELECT n FROM {source}");
+    p.exec(&format!(
+        "CREATE MATERIALIZED VIEW \"{generated}\" REFRESH COMPLETE ON DEMAND AS {select}"
+    ));
+    p.exec(&format!("CREATE TABLE {existing} (n NUMBER)"));
+    p.exec(&format!("INSERT INTO {existing} VALUES (1)"));
+    p.exec(&format!("CREATE MATERIALIZED VIEW {existing} ON PREBUILT TABLE REFRESH COMPLETE ON DEMAND AS {select}"));
+
+    let views = p.call("get_materialized_views", scope());
+    assert!(names(&views).contains(&generated));
+    assert!(names(&views).contains(&existing));
+    assert!(!names(&p.call("get_views", scope())).contains(&generated));
+    for method in ["get_tables", "get_schema_snapshot"] {
+        let tables = names(&p.call(method, scope()));
+        assert!(tables.contains(&existing) && tables.contains(&source));
+        assert!(!tables.contains(&generated));
+    }
+    for method in ["get_all_columns_batch", "get_all_foreign_keys_batch"] {
+        let batch = p.call(method, scope());
+        assert!(batch.get(&existing).is_some());
+        assert!(batch.get(&generated).is_none());
+    }
+    let columns = p.call("get_materialized_view_columns", target(&generated));
+    assert_eq!(names(&columns), ["N"]);
+    assert_eq!(
+        p.call("get_materialized_view_definition", target(&generated)),
+        select
+    );
+    let read = |p: &mut Plugin| {
+        p.call(
+            "execute_query",
+            json!({
+                "query":format!("SELECT n FROM \"{generated}\" ORDER BY n")
+            }),
+        )["rows"]
+            .clone()
+    };
+    p.exec(&format!("INSERT INTO {source} VALUES (2)"));
+    assert_eq!(read(&mut p), json!([[1]]));
+    assert_eq!(
+        p.call("refresh_materialized_view", target(&generated)),
+        Value::Null
+    );
+    assert_eq!(read(&mut p), json!([[1], [2]]));
+    let failure = p.call_raw(
+        "refresh_materialized_view",
+        json!({
+            "params":p.conn, "schema":schema, "view_name": "TABULARIS_MISSING_MV"
+        }),
+    );
+    assert!(failure["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Could not refresh materialized view"));
+    p.exec(&format!("DROP MATERIALIZED VIEW \"{generated}\""));
+    p.exec(&format!("DROP MATERIALIZED VIEW {existing}"));
+    p.exec(&format!("DROP TABLE {existing} PURGE"));
+    p.exec(&format!("DROP TABLE {source} PURGE"));
+}

@@ -158,7 +158,7 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | Manual commit | Planned ([#40](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/40)) |
 | Triggers (list, inspect, create, replace and drop) | ✅ |
 | PL/SQL packages, routine editing | Planned ([#42](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/42)) |
-| Materialized views in their own section | Planned ([#43](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/43)) |
+| Materialized views (list, inspect and refresh) | ✅ |
 | Read-only connections | To be evaluated ([#44](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/44)) |
 | Database users | Not planned for now |
 
@@ -171,6 +171,7 @@ Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer i
 - `RAW` and `BLOB` values are returned base64-encoded; `CLOB`/`LONG` as text.
 - Native `JSON` columns (21c+) are fetched as text: rust-oracle cannot create fetch buffers for the JSON type, so queries that hit one are transparently retried with the JSON columns wrapped in `JSON_SERIALIZE(... RETURNING CLOB)` (column list discovered server-side through `DBMS_SQL.DESCRIBE_COLUMNS2`).
 - The session and its SQL dialect are selected when the plugin connects, then reused across calls (guarded by an OCI ping).
+- Materialized views appear in their own section. The table list and schema snapshot omit their generated storage tables. A table registered with `ON PREBUILT TABLE` remains visible as a table. Refresh uses Oracle's configured refresh method through `DBMS_MVIEW.REFRESH` and requires the corresponding privileges.
 - Trailing semicolons are stripped from plain SQL (OCI rejects them) but kept for PL/SQL blocks, which need them.
 
 ## Known Limitations

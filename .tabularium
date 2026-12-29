@@ -85,6 +85,7 @@
   "capabilities": {
     "schemas": true,
     "views": true,
+    "materialized_views": true,
     "routines": true,
     "triggers": true,
     "routine_debug": 1,
