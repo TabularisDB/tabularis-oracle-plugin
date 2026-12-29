@@ -46,16 +46,16 @@ pub fn handle_request(request: &Value, execution: &Execution) -> Value {
         "get_all_columns_batch" => handlers::metadata::get_all_columns_batch(id, &params),
         "get_all_foreign_keys_batch" => handlers::metadata::get_all_foreign_keys_batch(id, &params),
 
+        // View mutation.
+        "create_view" => handlers::metadata::create_view(id, &params),
+        "alter_view" => handlers::metadata::alter_view(id, &params),
+        "drop_view" => handlers::metadata::drop_view(id, &params),
+
         // Materialized views.
         "get_materialized_views" => handlers::materialized_views::list(id, &params),
         "get_materialized_view_columns" => handlers::materialized_views::columns(id, &params),
         "get_materialized_view_definition" => handlers::materialized_views::definition(id, &params),
         "refresh_materialized_view" => handlers::materialized_views::refresh(id, &params),
-
-        // View mutation.
-        "create_view" => handlers::metadata::create_view(id, &params),
-        "alter_view" => handlers::metadata::alter_view(id, &params),
-        "drop_view" => handlers::metadata::drop_view(id, &params),
 
         // Triggers.
         "get_triggers" => handlers::triggers::get_triggers(id, &params),
