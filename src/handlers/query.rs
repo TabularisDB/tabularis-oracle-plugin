@@ -5,10 +5,16 @@
 //! follows the native drivers' pattern: fetch `limit + 1` rows, report
 //! `has_more` and truncate, leave `total_rows` unset (no COUNT round-trip).
 
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use oracle::Connection;
 use serde_json::{json, Value};
 
+use crate::client::Client;
 use crate::error::PluginError;
-use crate::handlers::{connect, req_str, respond};
+use crate::handlers::{connect, opt_str, req_str, respond};
+use crate::models::{inner_params, ConnectionParams};
 use crate::utils::pagination::offset_for;
 use crate::utils::sql::{is_wrappable, prepare_statement, returns_rows};
 
@@ -32,12 +38,85 @@ pub fn ping(id: Value, params: &Value) -> Value {
     })
 }
 
-pub fn execute_query(id: Value, params: &Value) -> Value {
-    respond(id, execute_query_impl(params))
+/// Only the owning request can interrupt this connection. The lock also
+/// serializes a late break with detaching the handle before cache reuse.
+#[derive(Default)]
+pub struct Execution {
+    cancelled: Arc<OnceLock<&'static str>>,
+    connection: Mutex<Option<Arc<Connection>>>,
 }
 
-fn execute_query_impl(params: &Value) -> Result<Value, PluginError> {
-    let client = connect(params)?;
+impl Execution {
+    pub fn cancel(&self, reason: &'static str) {
+        let connection = self.connection.lock().unwrap();
+        if self.cancelled.set(reason).is_err() {
+            return;
+        }
+        if let Some(conn) = connection.as_ref() {
+            if let Err(error) = conn.break_execution() {
+                eprintln!("oracle-plugin: could not interrupt query: {error}");
+            }
+        }
+    }
+
+    fn run(&self, mut client: Client, params: &Value) -> Result<Value, PluginError> {
+        {
+            let mut connection = self.connection.lock().unwrap();
+            if let Some(&reason) = self.cancelled.get() {
+                return Err(PluginError::internal(reason));
+            }
+            *connection = Some(Arc::clone(client.conn()));
+        }
+        client.cancelled = Some(self.cancelled.clone());
+        let result = execute_query_impl(&client, params);
+        *self.connection.lock().unwrap() = None;
+        match (self.cancelled.get(), result) {
+            (Some(reason), Err(error)) => Err(PluginError::internal(format!(
+                "{reason}: {}",
+                error.message
+            ))),
+            (_, result) => result,
+        }
+    }
+}
+
+pub fn timeout(params: &Value) -> Result<Option<Duration>, PluginError> {
+    let value = &inner_params(params)["query_timeout_secs"];
+    if value.is_null() {
+        return Ok(None);
+    }
+    let secs = value
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| PluginError::invalid_params("Invalid query_timeout_secs"))?;
+    Ok((secs > 0).then(|| Duration::from_secs(secs.into())))
+}
+
+pub fn execute_query(id: Value, params: &Value, execution: &Execution) -> Value {
+    respond(
+        id,
+        (|| {
+            if let Some(&reason) = execution.cancelled.get() {
+                return Err(PluginError::internal(reason));
+            }
+            let cp = ConnectionParams::from_value(inner_params(params));
+            let client = Client::for_session(cp, opt_str(params, "session_id"))?;
+            execution.run(client, params)
+        })(),
+    )
+}
+
+pub fn release_session(id: Value, params: &Value) -> Value {
+    respond(
+        id,
+        req_str(params, "session_id").map(|session| {
+            crate::client::release_session(&session);
+            Value::Null
+        }),
+    )
+}
+
+fn execute_query_impl(client: &Client, params: &Value) -> Result<Value, PluginError> {
     let query = req_str(params, "query")?;
     // The host sends `limit`; the published guide called it `page_size`.
     let limit = params
@@ -59,7 +138,7 @@ fn execute_query_impl(params: &Value) -> Result<Value, PluginError> {
                     client
                         .dialect()
                         .paginate(prepared, offset, probe)
-                        .execute(&client, prepared, offset, probe)?
+                        .execute(client, prepared, offset, probe)?
                 } else {
                     client.query_window(prepared, &[], offset, probe)?
                 };

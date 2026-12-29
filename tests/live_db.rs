@@ -11,14 +11,17 @@
 //! ```
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 struct Plugin {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    responses: mpsc::Receiver<Value>,
     next_id: u64,
     conn: Value,
 }
@@ -44,10 +47,20 @@ impl Plugin {
             .expect("spawn oracle-plugin");
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
+        let (sender, responses) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines() {
+                let response =
+                    serde_json::from_str(&line.unwrap()).expect("valid JSON-RPC response");
+                if sender.send(response).is_err() {
+                    break;
+                }
+            }
+        });
         let mut plugin = Plugin {
             child,
             stdin,
-            stdout,
+            responses,
             next_id: 0,
             conn,
         };
@@ -60,17 +73,52 @@ impl Plugin {
         Some(plugin)
     }
 
-    fn call_raw(&mut self, method: &str, params: Value) -> Value {
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         self.next_id += 1;
         let request =
             json!({ "jsonrpc": "2.0", "method": method, "params": params, "id": self.next_id });
         writeln!(self.stdin, "{request}").unwrap();
         self.stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        let response: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
-        assert_eq!(response["id"], self.next_id, "response id for {method}");
+        self.next_id
+    }
+
+    fn receive(&self, id: u64) -> Value {
+        let response = self
+            .responses
+            .recv_timeout(Duration::from_secs(30))
+            .expect("plugin response");
+        assert_eq!(response["id"], id, "response id for request {id}");
         response
+    }
+
+    fn call_raw(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.receive(id)
+    }
+
+    fn cancel(&mut self, id: u64) {
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"cancel","params":{"id":id}})
+        )
+        .unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn connect(&self) -> oracle::Connection {
+        if let Ok(dir) = std::env::var("ORACLE_CLIENT_LIB_DIR") {
+            oracle_plugin::settings::apply(&json!({ "client_lib_dir": dir }));
+        }
+        let host = self.conn["host"].as_str().unwrap();
+        let port = self.conn["port"].as_u64().unwrap();
+        let service = self.conn["database"].as_str().unwrap();
+        oracle::Connection::connect(
+            self.conn["username"].as_str().unwrap(),
+            self.conn["password"].as_str().unwrap(),
+            format!("{host}:{port}/{service}"),
+        )
+        .unwrap()
     }
 
     /// Call a method with the connection block merged in and return `result`,
@@ -478,23 +526,10 @@ fn metadata_query_and_crud_round_trip() {
 
 #[test]
 fn server_sessions_waits_cancel_and_terminate() {
-    use std::time::{Duration, Instant};
-
     let Some(mut p) = Plugin::start() else {
         eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle server sessions test");
         return;
     };
-
-    if let Ok(dir) = std::env::var("ORACLE_CLIENT_LIB_DIR") {
-        oracle_plugin::settings::apply(&json!({ "client_lib_dir": dir }));
-    }
-
-    let host = p.conn["host"].as_str().unwrap();
-    let port = p.conn["port"].as_u64().unwrap();
-    let service = p.conn["database"].as_str().unwrap();
-    let user = p.conn["username"].as_str().unwrap().to_string();
-    let password = p.conn["password"].as_str().unwrap().to_string();
-    let connect_str = format!("{host}:{port}/{service}");
 
     let table = format!("TABULARIS_SESS_{}", std::process::id());
     let _ = p.call_raw(
@@ -520,8 +555,7 @@ fn server_sessions_waits_cancel_and_terminate() {
         .unwrap();
 
     // Open a holder connection (autocommit off) and lock row 1.
-    let holder =
-        oracle::Connection::connect(&user, &password, &connect_str).expect("holder connect");
+    let holder = p.connect();
     let holder_id: String = holder
         .query_row_as(
             "SELECT SID || ',' || SERIAL# FROM V$SESSION WHERE SID = TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))",
@@ -533,8 +567,7 @@ fn server_sessions_waits_cancel_and_terminate() {
         .expect("holder row lock");
 
     // Open a waiter connection on a background thread blocked on row 1.
-    let waiter =
-        oracle::Connection::connect(&user, &password, &connect_str).expect("waiter connect");
+    let waiter = p.connect();
     let waiter_id: String = waiter
         .query_row_as(
             "SELECT SID || ',' || SERIAL# FROM V$SESSION WHERE SID = TO_NUMBER(SYS_CONTEXT('USERENV', 'SID'))",
@@ -749,4 +782,82 @@ fn trigger_round_trip() {
     assert!(!names(&p.call("get_triggers", list())).contains(&mixed));
     p.exec(&format!("DROP VIEW {view}"));
     p.exec(&format!("DROP TABLE {table} PURGE"));
+}
+
+#[test]
+fn cancel_and_timeout_are_isolated_by_tab() {
+    let Some(mut p) = Plugin::start() else { return };
+    let observer = p.connect();
+    // A CPU-bound SELECT also works on servers that only process in-band
+    // breaks while executing SQL, e.g. Oracle Free with DISABLE_OOB=ON.
+    let sql = "WITH nums AS (SELECT LEVEL n FROM dual CONNECT BY LEVEL <= 2000) \
+               SELECT SUM(a.n*b.n*c.n) FROM nums a, nums b, nums c";
+    let sid = |p: &mut Plugin, tab: &str| {
+        let result = p.call(
+            "execute_query",
+            json!({
+                "session_id": tab, "query": "SELECT SYS_CONTEXT('USERENV','SID') FROM dual"
+            }),
+        );
+        result["rows"][0][0].as_str().unwrap().to_owned()
+    };
+    let a = sid(&mut p, "a");
+    let b = sid(&mut p, "b");
+    assert_ne!(a, b);
+    let query = json!({"params":p.conn, "session_id":"a", "query":sql});
+    let id = p.send("execute_query", query.clone());
+
+    // Wait for the server to confirm execution before sending Stop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let count: i64 = observer.query_row_as(
+            "SELECT COUNT(*) FROM v$session WHERE sid = :1 AND status = 'ACTIVE' AND command = 3",
+            &[&a],
+        ).unwrap();
+        if count == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "query never reached the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let queued = p.send("execute_query", query.clone());
+    assert_eq!(sid(&mut p, "b"), b);
+    assert!(p.call("get_schemas", json!({})).is_array());
+    p.cancel(queued);
+    assert!(p.receive(queued)["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("before execution"));
+    p.cancel(id);
+    let response = p.receive(id);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ORA-01013"),
+        "{response}"
+    );
+    p.cancel(id);
+    assert_eq!(sid(&mut p, "a"), a);
+
+    let mut timed = query;
+    timed["params"]["query_timeout_secs"] = json!(1);
+    let started = Instant::now();
+    let response = p.call_raw("execute_query", timed);
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("timed out") && message.contains("ORA-01013"),
+        "{response}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(sid(&mut p, "a"), a);
+    assert_eq!(
+        p.call_raw("release_session", json!({"session_id":"a"}))["result"],
+        Value::Null
+    );
+    assert_eq!(sid(&mut p, "b"), b);
+    let remaining: i64 = observer
+        .query_row_as("SELECT COUNT(*) FROM v$session WHERE sid = :1", &[&a])
+        .unwrap();
+    assert_eq!(remaining, 0);
 }

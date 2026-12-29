@@ -1,22 +1,20 @@
-//! Entry point: read JSON-RPC lines from stdin, dispatch, write responses.
-//!
-//! One JSON-RPC request per line in, one response per line out. stdin is read
-//! on the main thread so `cancel` and `routine_debug` (including Stop) are
-//! dispatched immediately; ordinary requests are queued to one sequential
-//! worker, which preserves their order but cannot block Stop when a query
-//! waits on a row lock held by a paused debug target. Everything
-//! that can fail is turned into a JSON-RPC error response rather than a panic,
-//! so a single bad request never takes the plugin down.
+//! JSON-RPC over stdio. Keep the reader available for cancellation and
+//! debugger control while ordinary requests run on the bounded worker pool.
 
 // GUI subsystem on Windows: the host spawns us with piped stdio (which still
 // works), and without this a console window pops up next to the app.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod dispatch;
+
+use dispatch::Dispatcher;
 use oracle_plugin::{debugger, rpc};
 use serde_json::Value;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
+
+const WORKERS: usize = 4;
 static OUTPUT_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn write_response(out: &Arc<Mutex<io::Stdout>>, response: Value) -> bool {
@@ -36,18 +34,17 @@ fn write_response(out: &Arc<Mutex<io::Stdout>>, response: Value) -> bool {
 fn main() {
     let stdin = io::stdin();
     let out = Arc::new(Mutex::new(io::stdout()));
-    let (queue, ordinary) = mpsc::channel::<String>();
-    let worker = {
-        let out = out.clone();
-        std::thread::spawn(move || {
-            for line in ordinary {
-                if OUTPUT_FAILED.load(Ordering::Acquire)
-                    || !write_response(&out, rpc::handle_line(&line))
-                {
-                    break;
-                }
-            }
+    let dispatcher = Arc::new(Dispatcher::default());
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|_| {
+            let dispatcher = dispatcher.clone();
+            let out = out.clone();
+            std::thread::spawn(move || dispatcher.work(|response| write_response(&out, response)))
         })
+        .collect();
+    let monitor = {
+        let dispatcher = dispatcher.clone();
+        std::thread::spawn(move || dispatcher.monitor())
     };
 
     for line in stdin.lock().lines() {
@@ -60,21 +57,41 @@ fn main() {
             continue;
         }
 
-        let request = serde_json::from_str::<Value>(trimmed).ok();
-        let method = request.as_ref().and_then(|v| v["method"].as_str());
+        let request = match serde_json::from_str::<Value>(trimmed) {
+            Ok(request) => request,
+            Err(error) => {
+                if !write_response(
+                    &out,
+                    rpc::error_response(Value::Null, -32700, &format!("parse error: {error}")),
+                ) {
+                    break;
+                }
+                continue;
+            }
+        };
+        let method = request["method"].as_str();
         // Host timeout/abort sends a JSON-RPC notification `cancel` (no top-level
         // id). `$/cancelRequest` is accepted as an alias. Do not reply.
         if matches!(method, Some("cancel") | Some("$/cancelRequest")) {
-            debugger::cancel_request(&request.unwrap()["params"]["id"]);
+            let id = &request["params"]["id"];
+            debugger::cancel_request(id);
+            if let Some(response) = dispatcher.cancel(id) {
+                if !write_response(&out, response) {
+                    break;
+                }
+            }
+        } else if method == Some("initialize") {
+            if !write_response(&out, rpc::handle_request(&request, &Default::default())) {
+                break;
+            }
         } else if method == Some("routine_debug") {
-            let request = request.unwrap();
             let id = request["id"].clone();
             match debugger::begin_request(&id, &request["params"]) {
                 Ok(ticket) => {
                     let out = out.clone();
                     std::thread::spawn(move || {
                         let _ticket = ticket;
-                        write_response(&out, rpc::handle_line(&line));
+                        write_response(&out, rpc::handle_request(&request, &Default::default()));
                     });
                 }
                 Err(error) => {
@@ -83,13 +100,16 @@ fn main() {
                     }
                 }
             }
-        } else if queue.send(trimmed.to_string()).is_err() {
-            break;
+        } else if let Err(response) = dispatcher.submit(request) {
+            if !write_response(&out, response) {
+                break;
+            }
         }
     }
-    // Release debug targets first so a queued query blocked on their locks can
-    // finish, then drain the ordinary queue.
-    drop(queue);
+    dispatcher.close();
     debugger::shutdown();
-    let _ = worker.join();
+    for worker in workers {
+        let _ = worker.join();
+    }
+    let _ = monitor.join();
 }

@@ -154,7 +154,7 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | Visual EXPLAIN and EXPLAIN ANALYZE | ✅ |
 | Server sessions: list, terminate, blocking chains; cancel a running query (18c+) | ✅ |
 | PL/SQL debugger for procedures and functions (see [Native routine debugging](#native-routine-debugging)) | ✅ |
-| Stop a running query on the server, query time limit | Planned ([#39](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/39)) |
+| Editor Stop and query time limit (Oracle 11gR2 and newer) | ✅ |
 | Manual commit | Planned ([#40](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/40)) |
 | Triggers (list, inspect, create, replace and drop) | ✅ |
 | PL/SQL packages, routine editing | Planned ([#42](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/42)) |
@@ -177,7 +177,8 @@ Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer i
 
 - The Oracle Instant Client must be installed separately; its license does not allow bundling it in the plugin archive.
 - Oracle 11gR2 support was verified on 11.2.0.3.0 with Oracle Instant Client 19.33 on Linux x86-64. Use a client version compatible with your server. Native identity columns and the routine debugger are unavailable on 11gR2.
-- Requests run one at a time, so a long query delays the explorer and the other tabs.
+- Each editor tab has its own Oracle connection. Requests in a tab run in order. Up to four ordinary requests can run in parallel across tabs and connections. The plugin keeps up to 16 idle connections and closes them after five minutes of inactivity or when the tab is released.
+- Editor Stop and the connection's query timeout (`query_timeout_secs`, zero or omitted for no limit) send an OCI break to the running statement. This works independently of the 18c+ server session administration feature. Cancellation depends on Oracle Net delivering the break. With in-band breaks, Oracle can defer cancellation while waiting for a lock. If a proxy or container port forwarder drops urgent TCP data, check the [Oracle Net `DISABLE_OOB` setting](https://docs.oracle.com/en/database/oracle/oracle-database/19/netrf/parameters-for-the-sqlnet.ora.html) on the client and server.
 - Every statement is committed immediately.
 - Trigger edits use a single CREATE OR REPLACE statement. Oracle can store an invalid trigger and replace the previous definition even when compilation fails. The plugin reports the errors from ALL_ERRORS. An enabled invalid trigger can block the triggering statement until it is fixed or disabled. Reading the edit script requires access through DBMS_METADATA.
 - PL/SQL packages, routine editing and database-user management are not implemented yet.
@@ -218,6 +219,7 @@ echo '{"jsonrpc":"2.0","method":"get_tables","params":{"params":{"host":"localho
 src/
 ├── main.rs              # stdio JSON-RPC loop
 ├── rpc.rs               # method routing + response helpers
+├── dispatch.rs          # per-tab ordering, worker pool and deadlines
 ├── client.rs            # connect-string building, session cache, query/execute
 ├── settings.rs          # initialize-time settings (Instant Client location)
 ├── models.rs            # ConnectionParams
@@ -258,7 +260,7 @@ preview, and a preview starts at most once. Stop, RPC cancellation of a
 start/continue/step, stdin EOF and an abandoned-session lease (120 seconds
 while running, 30 minutes while paused at a stop)
 interrupt execution and release both connections. Ordinary SQL requests run on
-a separate sequential worker, so a query blocked on a row lock held by a paused
+a separate worker pool, so a query blocked on a row lock held by a paused
 target never delays Stop. Native target timeouts
 use abort-on-timeout, never resume-on-timeout.
 

@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ConnectionParams {
     pub driver: Option<String>,
     pub host: Option<String>,
