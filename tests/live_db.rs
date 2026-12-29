@@ -84,6 +84,17 @@ impl Plugin {
         response["result"].clone()
     }
 
+    fn current_schema(&mut self) -> String {
+        let result = self.call(
+            "execute_query",
+            json!({ "query": "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL" }),
+        );
+        result["rows"][0][0]
+            .as_str()
+            .expect("current Oracle schema")
+            .to_owned()
+    }
+
     fn exec(&mut self, sql: &str) {
         self.call("execute_query", json!({ "query": sql }));
     }
@@ -110,7 +121,7 @@ fn metadata_query_and_crud_round_trip() {
         eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle test");
         return;
     };
-    let schema = p.conn["username"].as_str().unwrap().to_ascii_uppercase();
+    let schema = p.current_schema();
 
     assert_eq!(
         p.call("test_connection", json!({})),
@@ -613,4 +624,129 @@ fn server_sessions_waits_cancel_and_terminate() {
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
+}
+
+#[test]
+fn trigger_round_trip() {
+    let Some(mut p) = Plugin::start() else {
+        eprintln!("ORACLE_TEST_HOST not set; skipping live Oracle trigger test");
+        return;
+    };
+    let schema = p.current_schema();
+    let target = |name: &str| json!({"schema": schema, "trigger_name": name, "table_name": ""});
+    let save = |sql: &str| json!({"schema": schema, "trigger_sql": sql});
+    let list = || json!({"schema": schema});
+    let suffix = std::process::id();
+    let table = format!("TABULARIS_T_{suffix}");
+    let view = format!("TABULARIS_V_{suffix}");
+    let schema_trigger = format!("TABULARIS_S_{suffix}");
+    let mixed = format!("Mixed Trigger {suffix}");
+    p.exec(&format!("CREATE TABLE {table} (n NUMBER)"));
+    p.exec(&format!("CREATE VIEW {view} AS SELECT n FROM {table}"));
+
+    let sql = format!("CREATE TRIGGER \"{mixed}\" BEFORE INSERT ON {table} FOR EACH ROW\nBEGIN\n :NEW.n := 42;\nEND;");
+    assert_eq!(p.call("create_trigger", save(&sql)), Value::Null);
+    let definition = p.call("get_trigger_definition", target(&mixed));
+    let definition = definition.as_str().unwrap();
+    assert!(definition.starts_with("CREATE OR REPLACE"));
+    assert!(definition.ends_with("END;"));
+    p.call(
+        "create_trigger",
+        save(&definition.replace(":= 42;", ":= 73;")),
+    );
+    p.exec(&format!("INSERT INTO {table} VALUES (1)"));
+    let rows = p.call(
+        "execute_query",
+        json!({"query": format!("SELECT n FROM {table}")}),
+    );
+    assert_eq!(rows["rows"], json!([[73]]));
+
+    let active = p.call("get_trigger_definition", target(&mixed));
+    let invalid = format!("CREATE OR REPLACE TRIGGER \"{mixed}\" BEFORE INSERT ON {table} FOR EACH ROW\nBEGIN\n :NEW.missing := 1;\nEND;");
+    let response = p.call_raw(
+        "create_trigger",
+        json!({"params": p.conn, "schema": schema, "trigger_sql": invalid}),
+    );
+    let error = response["error"]["message"].as_str().unwrap();
+    assert!(
+        error.contains("compilation errors") && error.contains("PLS-"),
+        "{error}"
+    );
+    assert!(
+        error.contains("previous definition has been replaced"),
+        "{error}"
+    );
+    let stored = p.call("get_trigger_definition", target(&mixed));
+    assert!(stored.as_str().unwrap().contains(":NEW.missing"));
+    let blocked = p.call_raw(
+        "execute_query",
+        json!({"params": p.conn, "query": format!("INSERT INTO {table} VALUES (1)")}),
+    );
+    assert!(
+        blocked["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("ORA-04098"),
+        "{blocked}"
+    );
+    p.call("create_trigger", save(active.as_str().unwrap()));
+    p.exec(&format!("INSERT INTO {table} VALUES (1)"));
+    let rows = p.call(
+        "execute_query",
+        json!({"query": format!("SELECT n FROM {table} ORDER BY n")}),
+    );
+    assert_eq!(rows["rows"], json!([[73], [73]]));
+    p.exec(&format!("ALTER TRIGGER \"{mixed}\" DISABLE"));
+    let disabled = p.call("get_trigger_definition", target(&mixed));
+    p.call("create_trigger", save(disabled.as_str().unwrap()));
+    let triggers = p.call("get_triggers", list());
+    let row = triggers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == mixed)
+        .unwrap();
+    assert_eq!(row["table_name"], table);
+    assert_eq!(row["event"], "INSERT");
+    assert!(row["timing"].as_str().unwrap().contains("DISABLED"));
+    p.exec(&format!("INSERT INTO {table} VALUES (2)"));
+    let rows = p.call(
+        "execute_query",
+        json!({"query": format!("SELECT n FROM {table} ORDER BY n")}),
+    );
+    assert_eq!(rows["rows"], json!([[2], [73], [73]]));
+
+    let compound = format!("TABULARIS_C_{suffix}");
+    let instead = format!("TABULARIS_I_{suffix}");
+    for (name, clause, base) in [
+        (&compound, format!("FOR INSERT OR UPDATE ON {table} COMPOUND TRIGGER\nAFTER STATEMENT IS BEGIN NULL; END AFTER STATEMENT;\nEND;"), table.as_str()),
+        (&instead, format!("INSTEAD OF INSERT ON {view} BEGIN NULL; END;"), view.as_str()),
+        (&schema_trigger, "AFTER CREATE ON SCHEMA BEGIN NULL; END;".to_owned(), ""),
+    ] {
+        p.call("create_trigger", save(&format!("CREATE TRIGGER {name} {clause}")));
+        let triggers = p.call("get_triggers", list());
+        let row = triggers.as_array().unwrap().iter().find(|row| row["name"] == name.as_str()).unwrap();
+        assert_eq!(row["table_name"], base);
+        let definition = p.call("get_trigger_definition", target(name));
+        p.call("create_trigger", save(definition.as_str().unwrap()));
+        p.call("drop_trigger", target(name));
+    }
+    let bad_sql = format!(
+        "CREATE OR REPLACE TRIGGER \"{mixed}\" BEFORE INSERT ON missing_table BEGIN NULL; END;"
+    );
+    let response = p.call_raw(
+        "create_trigger",
+        json!({"params": p.conn, "schema": schema, "trigger_sql": bad_sql}),
+    );
+    assert!(response.get("error").is_some());
+    assert_eq!(p.call("get_trigger_definition", target(&mixed)), disabled);
+    let response = p.call_raw(
+        "create_trigger",
+        json!({"params": p.conn, "schema": schema, "trigger_sql": "DROP TABLE nonexistent_table"}),
+    );
+    assert_eq!(response["error"]["code"], -32602);
+    p.call("drop_trigger", target(&mixed));
+    assert!(!names(&p.call("get_triggers", list())).contains(&mixed));
+    p.exec(&format!("DROP VIEW {view}"));
+    p.exec(&format!("DROP TABLE {table} PURGE"));
 }

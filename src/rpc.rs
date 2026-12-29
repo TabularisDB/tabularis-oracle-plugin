@@ -47,6 +47,12 @@ pub fn handle_line(line: &str) -> Value {
         "alter_view" => handlers::metadata::alter_view(id, &params),
         "drop_view" => handlers::metadata::drop_view(id, &params),
 
+        // Triggers.
+        "get_triggers" => handlers::triggers::get_triggers(id, &params),
+        "get_trigger_definition" => handlers::triggers::get_trigger_definition(id, &params),
+        "create_trigger" => handlers::triggers::create_trigger(id, &params),
+        "drop_trigger" => handlers::triggers::drop_trigger(id, &params),
+
         // Query execution.
         "execute_query" => handlers::query::execute_query(id, &params),
         "explain_query" => handlers::explain::explain_query(id, &params),

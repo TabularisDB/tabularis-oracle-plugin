@@ -156,7 +156,7 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | PL/SQL debugger for procedures and functions (see [Native routine debugging](#native-routine-debugging)) | ✅ |
 | Stop a running query on the server, query time limit | Planned ([#39](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/39)) |
 | Manual commit | Planned ([#40](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/40)) |
-| Triggers | Planned ([#41](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/41)) |
+| Triggers (list, inspect, create, replace and drop) | ✅ |
 | PL/SQL packages, routine editing | Planned ([#42](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/42)) |
 | Materialized views in their own section | Planned ([#43](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/43)) |
 | Read-only connections | To be evaluated ([#44](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/44)) |
@@ -179,7 +179,8 @@ Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer i
 - Oracle 11gR2 support was verified on 11.2.0.3.0 with Oracle Instant Client 19.33 on Linux x86-64. Use a client version compatible with your server. Native identity columns and the routine debugger are unavailable on 11gR2.
 - Requests run one at a time, so a long query delays the explorer and the other tabs.
 - Every statement is committed immediately.
-- Triggers, PL/SQL packages, routine editing and database-user management are not implemented yet.
+- Trigger edits use a single CREATE OR REPLACE statement. Oracle can store an invalid trigger and replace the previous definition even when compilation fails. The plugin reports the errors from ALL_ERRORS. An enabled invalid trigger can block the triggering statement until it is fixed or disabled. Reading the edit script requires access through DBMS_METADATA.
+- PL/SQL packages, routine editing and database-user management are not implemented yet.
 - EXPLAIN ANALYZE requires read access to dynamic performance views.
 
 ## Development
