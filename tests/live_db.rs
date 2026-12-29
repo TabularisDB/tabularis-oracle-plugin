@@ -861,3 +861,84 @@ fn cancel_and_timeout_are_isolated_by_tab() {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+#[test]
+fn manual_commit_round_trip() {
+    let Some(mut p) = Plugin::start() else { return };
+    let table = format!("TABULARIS_TX_{}", std::process::id());
+    let insert = |n: i32| format!("INSERT INTO {table} VALUES ({n})");
+    let select = format!("SELECT n FROM {table} ORDER BY n");
+    let run = |p: &mut Plugin, tab: &str, sql: &str| {
+        p.call(
+            "execute_query",
+            json!({"session_id": tab, "query":sql, "manual_commit":true}),
+        )
+    };
+    let session = |tab: &str| json!({"session_id":tab});
+    let state = |p: &mut Plugin, tab: &str| {
+        p.call("get_session_state", session(tab))["in_transaction"]
+            .as_bool()
+            .unwrap()
+    };
+    let visible = |p: &mut Plugin| p.call("execute_query", json!({"query":select}))["rows"].clone();
+    p.exec(&format!("CREATE TABLE {table} (n NUMBER PRIMARY KEY)"));
+    assert!(!state(&mut p, "unknown"));
+    assert_eq!(run(&mut p, "a", &select)["in_transaction"], false);
+    assert_eq!(run(&mut p, "a", &insert(1))["in_transaction"], true);
+    assert!(state(&mut p, "a"));
+    assert_eq!(run(&mut p, "a", &select)["result"]["rows"], json!([[1]]));
+    assert_eq!(run(&mut p, "b", &select)["result"]["rows"], json!([]));
+    assert_eq!(visible(&mut p), json!([]));
+    assert_eq!(run(&mut p, "b", &insert(2))["in_transaction"], true);
+    let error = run(&mut p, "a", &insert(1));
+    assert!(
+        error["error"].as_str().unwrap().contains("ORA-00001"),
+        "{error}"
+    );
+    assert_eq!(error["in_transaction"], true);
+    assert_eq!(
+        p.call("rollback_session", session("a"))["in_transaction"],
+        false
+    );
+    assert!(state(&mut p, "b"));
+    assert_eq!(
+        p.call("commit_session", session("b"))["in_transaction"],
+        false
+    );
+    assert_eq!(visible(&mut p), json!([[2]]));
+
+    let batch = p.call("execute_query_batch", json!({
+        "session_id":"a", "manual_commit":true, "queries":[insert(3), select, insert(3), insert(4)]
+    }));
+    assert_eq!(batch["in_transaction"], true);
+    assert_eq!(batch["results"][1]["result"]["rows"], json!([[2], [3]]));
+    assert!(batch["results"][2]["error"]
+        .as_str()
+        .unwrap()
+        .contains("ORA-00001"));
+    assert_eq!(batch["results"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        run(&mut p, "a", "BEGIN COMMIT; END;")["in_transaction"],
+        false
+    );
+    assert_eq!(visible(&mut p), json!([[2], [3]]));
+    assert_eq!(run(&mut p, "a", &insert(4))["in_transaction"], true);
+    let ddl = format!("ALTER TABLE {table} ADD (note VARCHAR2(10))");
+    assert_eq!(run(&mut p, "a", &ddl)["in_transaction"], false);
+    assert_eq!(visible(&mut p), json!([[2], [3], [4]]));
+    let auto = p.call("execute_query", json!({"session_id":"a", "query":select}));
+    assert_eq!(auto["rows"], json!([[2], [3], [4]]));
+
+    let update = format!("UPDATE {table} SET n = 5 WHERE n = 4");
+    assert_eq!(run(&mut p, "a", &update)["in_transaction"], true);
+    let invalid = p.call_raw(
+        "execute_query",
+        json!({"params":p.conn, "session_id":"a", "query":update}),
+    );
+    assert!(invalid.get("error").is_some());
+    assert!(state(&mut p, "a"));
+    assert_eq!(p.call("release_session", session("a")), Value::Null);
+    assert!(!state(&mut p, "a"));
+    assert_eq!(visible(&mut p), json!([[2], [3], [4]]));
+    p.exec(&format!("DROP TABLE {table} PURGE"));
+}
