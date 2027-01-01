@@ -87,6 +87,7 @@
     "views": true,
     "materialized_views": true,
     "routines": true,
+    "routine_management": true,
     "triggers": true,
     "routine_debug": 1,
     "file_based": false,

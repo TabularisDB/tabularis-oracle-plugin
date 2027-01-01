@@ -25,7 +25,7 @@ pub struct QueryResult {
     pub affected: u64,
 }
 
-enum QueryFailure {
+pub(crate) enum QueryFailure {
     Open(oracle::Error),
     Fetch(oracle::Error),
     Cancelled,
@@ -303,7 +303,7 @@ impl Client {
 
     // A break can land between round trips. Do not start another OCI call
     // after cancellation, including pagination and JSON recovery retries.
-    fn check_cancelled(&self) -> Result<(), QueryFailure> {
+    pub(crate) fn check_cancelled(&self) -> Result<(), QueryFailure> {
         if self
             .cancelled
             .as_ref()

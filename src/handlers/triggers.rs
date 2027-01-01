@@ -2,8 +2,7 @@
 
 use serde_json::{json, Value};
 
-use super::{cell_i64, cell_str, connect, req_str, resolve_schema, respond};
-use crate::client::Client;
+use super::{cell_str, connect, req_str, resolve_schema, respond};
 use crate::error::PluginError;
 use crate::utils::identifiers::{qualify, quote};
 use crate::utils::sql::trigger_target;
@@ -119,39 +118,18 @@ pub fn create_trigger(id: Value, params: &Value) -> Value {
             if execution.is_err() && client.compilation_warning().is_none() {
                 return execution.map(|_| Value::Null);
             }
-            check_compilation(&client, &owner, &target.name)?;
+            if let Some(errors) =
+                super::compilation_errors(&client, &owner, &target.name, "TRIGGER")?
+            {
+                return Err(PluginError::internal(format!(
+                    "Trigger {owner}.{}: Oracle stored the trigger with compilation errors. Any previous definition has been replaced.\n{errors}",
+                    target.name
+                )));
+            }
             execution?;
             Ok(Value::Null)
         })(),
     )
-}
-
-fn check_compilation(client: &Client, owner: &str, name: &str) -> Result<(), PluginError> {
-    let result = client.query(
-        "SELECT line, position, text FROM all_errors \
-         WHERE owner = :1 AND name = :2 AND type = 'TRIGGER' AND attribute = 'ERROR' \
-         ORDER BY sequence",
-        &[json!(owner), json!(name)],
-    )?;
-    if result.rows.is_empty() {
-        return Ok(());
-    }
-    let errors = result
-        .rows
-        .iter()
-        .map(|row| {
-            format!(
-                "{}:{} {}",
-                cell_i64(row, 0),
-                cell_i64(row, 1),
-                row[2].as_str().unwrap_or_default().trim()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    Err(PluginError::internal(format!(
-        "Trigger {owner}.{name}: Oracle stored the trigger with compilation errors. Any previous definition has been replaced.\n{errors}"
-    )))
 }
 
 pub fn drop_trigger(id: Value, params: &Value) -> Value {

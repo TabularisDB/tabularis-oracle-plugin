@@ -8,7 +8,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use oracle::Connection;
+use oracle::{sql_type::OracleType, Connection};
 use serde_json::{json, Value};
 
 use crate::client::Client;
@@ -230,6 +230,11 @@ fn execute_query_impl(client: &Client, params: &Value, query: &str) -> Result<Va
 
     let prepared = prepare_statement(query);
 
+    if prepared.starts_with(super::routines::OUTPUT_MARKER) && crate::utils::sql::is_plsql(prepared)
+    {
+        return execute_with_output(client, prepared);
+    }
+
     if returns_rows(prepared) {
         match limit {
             Some(size) => {
@@ -274,7 +279,34 @@ fn execute_query_impl(client: &Client, params: &Value, query: &str) -> Result<Va
         }
     } else {
         // DML/DDL/PLSQL: no result set, report the affected-row count.
-        let affected = client.execute(prepared, &[])?;
+        let affected = client.execute(prepared, &[]).map_err(|error| {
+            if client.compilation_warning().is_none() {
+                return error;
+            }
+            let Some((kind, target)) = crate::utils::sql::create_target(prepared) else {
+                return error;
+            };
+            let owner = target.schema.or_else(|| {
+                client
+                    .query_single(
+                        "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
+                        &[],
+                    )
+                    .ok()
+                    .flatten()
+            });
+            if let Some(owner) = owner {
+                if let Ok(Some(errors)) =
+                    super::compilation_errors(client, &owner, &target.name, kind)
+                {
+                    return PluginError::internal(format!(
+                        "{}\n{kind} {owner}.{}\n{errors}",
+                        error.message, target.name
+                    ));
+                }
+            }
+            error
+        })?;
         Ok(json!({
             "columns": [],
             "rows": [],
@@ -283,4 +315,35 @@ fn execute_query_impl(client: &Client, params: &Value, query: &str) -> Result<Va
             "pagination": Value::Null,
         }))
     }
+}
+
+// Only generated calls requesting output use the server buffer. Keep the
+// setup, execution and readback on the same connection, even across errors.
+fn execute_with_output(client: &crate::client::Client, sql: &str) -> Result<Value, PluginError> {
+    let conn = client.conn();
+    client.execute("BEGIN SYS.DBMS_OUTPUT.ENABLE(1000000); END;", &[])?;
+    let result = (|| {
+        let affected = client.execute(sql, &[])?;
+        let mut read = conn
+            .statement("BEGIN SYS.DBMS_OUTPUT.GET_LINE(:line, :status); END;")
+            .build()?;
+        let mut rows = Vec::new();
+        loop {
+            client.check_cancelled()?;
+            read.execute(&[&OracleType::Varchar2(32767), &OracleType::Number(10, 0)])?;
+            if read.bind_value::<_, i32>(2)? != 0 {
+                break;
+            }
+            let line: Option<String> = read.bind_value(1)?;
+            rows.push(json!([line]));
+        }
+        Ok::<_, PluginError>(json!({
+            "columns": ["DBMS_OUTPUT"], "rows": rows, "affected_rows": affected,
+            "truncated": false, "pagination": Value::Null
+        }))
+    })();
+    let cleanup = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
+    let value = result?;
+    cleanup?;
+    Ok(value)
 }
