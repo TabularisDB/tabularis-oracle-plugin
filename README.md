@@ -159,7 +159,7 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | Triggers (list, inspect, create, replace and drop) | ✅ |
 | PL/SQL packages, routine editing | Planned ([#42](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/42)) |
 | Materialized views in their own section | Planned ([#43](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/43)) |
-| Read-only connections | To be evaluated ([#44](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/44)) |
+| Database-enforced read-only connections | Use a restricted Oracle account ([#44](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/44)) |
 | Database users | Not planned for now |
 
 Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer it.
@@ -184,6 +184,17 @@ Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer i
 - Trigger edits use a single CREATE OR REPLACE statement. Oracle can store an invalid trigger and replace the previous definition even when compilation fails. The plugin reports the errors from ALL_ERRORS. An enabled invalid trigger can block the triggering statement until it is fixed or disabled. Reading the edit script requires access through DBMS_METADATA.
 - PL/SQL packages, routine editing and database-user management are not implemented yet.
 - EXPLAIN ANALYZE requires read access to dynamic performance views.
+
+### Read-only access
+
+The plugin does not advertise `read_only_queries`. On Oracle 11gR2 (11.2.0.3.0) and 19c, `SET TRANSACTION READ ONLY` rejected ordinary DML, `SELECT FOR UPDATE` and writes in a regular PL/SQL block. A `SELECT` calling an autonomous function still committed a write, even after the caller rolled back. DDL and `TRUNCATE` also succeeded, and an explicit `COMMIT` allowed subsequent writes. The transaction setting cannot protect a writable account.
+
+For read-only access, use a dedicated account that owns no application objects. Grant `CREATE SESSION` and `SELECT` only on the tables or views it needs. Review inherited roles, public grants and callable code for write access, including functions reachable through views. For example, for an existing account:
+
+```sql
+GRANT CREATE SESSION TO reporting_user;
+GRANT SELECT ON app.orders TO reporting_user;
+```
 
 ## Development
 
