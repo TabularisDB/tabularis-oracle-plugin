@@ -3,6 +3,7 @@
 pub mod crud;
 pub mod ddl;
 pub mod explain;
+pub mod materialized_views;
 pub mod metadata;
 pub mod query;
 pub mod routines;

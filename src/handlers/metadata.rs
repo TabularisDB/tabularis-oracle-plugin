@@ -33,6 +33,9 @@ const TABLES_QUERY: &str = "SELECT t.table_name, tc.comments \
       AND tc.table_type = 'TABLE' \
      WHERE t.owner = :1 AND t.nested = 'NO' AND t.secondary = 'N' \
        AND t.table_name NOT LIKE 'BIN$%' \
+       AND NOT EXISTS (SELECT 1 FROM all_mviews m \
+                       WHERE m.owner = t.owner AND m.container_name = t.table_name \
+                         AND m.build_mode <> 'PREBUILT') \
      ORDER BY t.table_name";
 
 fn table_metadata(rows: &[Vec<Value>]) -> Vec<Value> {
@@ -154,7 +157,7 @@ fn column_metadata(rows: &[Vec<Value>], pks: &HashSet<(String, String)>) -> Grou
     grouped
 }
 
-fn columns_grouped(
+pub(super) fn columns_grouped(
     client: &Client,
     owner: &str,
     table: Option<&str>,

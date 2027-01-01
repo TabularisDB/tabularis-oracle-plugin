@@ -57,6 +57,12 @@ pub fn handle_request(request: &Value, execution: &Execution) -> Value {
         "alter_view" => handlers::metadata::alter_view(id, &params),
         "drop_view" => handlers::metadata::drop_view(id, &params),
 
+        // Materialized views.
+        "get_materialized_views" => handlers::materialized_views::list(id, &params),
+        "get_materialized_view_columns" => handlers::materialized_views::columns(id, &params),
+        "get_materialized_view_definition" => handlers::materialized_views::definition(id, &params),
+        "refresh_materialized_view" => handlers::materialized_views::refresh(id, &params),
+
         // Triggers.
         "get_triggers" => handlers::triggers::get_triggers(id, &params),
         "get_trigger_definition" => handlers::triggers::get_trigger_definition(id, &params),
