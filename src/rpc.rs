@@ -39,12 +39,18 @@ pub fn handle_request(request: &Value, execution: &Execution) -> Value {
         "get_views" => handlers::metadata::get_views(id, &params),
         "get_view_definition" => handlers::metadata::get_view_definition(id, &params),
         "get_view_columns" => handlers::metadata::get_view_columns(id, &params),
-        "get_routines" => handlers::metadata::get_routines(id, &params),
-        "get_routine_parameters" => handlers::metadata::get_routine_parameters(id, &params),
-        "get_routine_definition" => handlers::metadata::get_routine_definition(id, &params),
+        "get_routines" => handlers::routines::list(id, &params),
+        "get_routine_parameters" => handlers::routines::parameters(id, &params),
+        "get_routine_definition" => handlers::routines::definition(id, &params),
         "get_schema_snapshot" => handlers::metadata::get_schema_snapshot(id, &params),
         "get_all_columns_batch" => handlers::metadata::get_all_columns_batch(id, &params),
         "get_all_foreign_keys_batch" => handlers::metadata::get_all_foreign_keys_batch(id, &params),
+
+        // Routine management.
+        "routine_create_template" => handlers::routines::template(id, &params),
+        "get_routine_edit_script" => handlers::routines::edit_script(id, &params),
+        "build_routine_call_sql" => handlers::routines::call_sql(id, &params),
+        "drop_routine" => handlers::routines::drop_routine(id, &params),
 
         // View mutation.
         "create_view" => handlers::metadata::create_view(id, &params),

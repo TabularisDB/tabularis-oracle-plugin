@@ -78,7 +78,7 @@ fn create_object<'a>(sql: &mut &'a str) -> &'a str {
     keyword
 }
 
-fn trigger_identifier(sql: &mut &str) -> Option<String> {
+fn object_identifier(sql: &mut &str) -> Option<String> {
     let input = skip_trivia(sql);
     if let Some(quoted) = input.strip_prefix('"') {
         let (name, rest) = quoted.split_once('"')?;
@@ -89,38 +89,57 @@ fn trigger_identifier(sql: &mut &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_ascii_uppercase())
 }
 
-pub(crate) struct TriggerTarget {
+pub(crate) struct ObjectTarget {
     pub schema: Option<String>,
     pub name: String,
     pub offset: usize,
 }
 
-pub(crate) fn trigger_target(sql: &str) -> Result<TriggerTarget, crate::error::PluginError> {
-    let invalid =
-        || crate::error::PluginError::invalid_params("Expected a CREATE TRIGGER statement");
+pub(crate) fn trigger_target(sql: &str) -> Result<ObjectTarget, crate::error::PluginError> {
+    create_target(sql)
+        .filter(|(kind, _)| *kind == "TRIGGER")
+        .map(|(_, target)| target)
+        .ok_or_else(|| {
+            crate::error::PluginError::invalid_params("Expected a CREATE TRIGGER statement")
+        })
+}
+
+pub(crate) fn create_target(sql: &str) -> Option<(&'static str, ObjectTarget)> {
     let mut rest = sql;
     if !next_keyword(&mut rest).eq_ignore_ascii_case("CREATE") {
-        return Err(invalid());
+        return None;
     }
-    if !create_object(&mut rest).eq_ignore_ascii_case("TRIGGER") {
-        return Err(invalid());
-    }
+    let kind = match create_object(&mut rest).to_ascii_uppercase().as_str() {
+        "TRIGGER" => "TRIGGER",
+        "FUNCTION" => "FUNCTION",
+        "PROCEDURE" => "PROCEDURE",
+        "PACKAGE" => {
+            let mut tail = rest;
+            if next_keyword(&mut tail).eq_ignore_ascii_case("BODY") {
+                rest = tail;
+                "PACKAGE BODY"
+            } else {
+                "PACKAGE"
+            }
+        }
+        _ => return None,
+    };
     let offset = sql.len() - skip_trivia(rest).len();
-    let first = trigger_identifier(&mut rest).ok_or_else(invalid)?;
+    let first = object_identifier(&mut rest)?;
     let (schema, name) = if let Some(tail) = skip_trivia(rest).strip_prefix('.') {
         rest = tail;
-        (
-            Some(first),
-            trigger_identifier(&mut rest).ok_or_else(invalid)?,
-        )
+        (Some(first), object_identifier(&mut rest)?)
     } else {
         (None, first)
     };
-    Ok(TriggerTarget {
-        schema,
-        name,
-        offset,
-    })
+    Some((
+        kind,
+        ObjectTarget {
+            schema,
+            name,
+            offset,
+        },
+    ))
 }
 
 /// Is this a PL/SQL block or stored-code definition? Those keep their trailing

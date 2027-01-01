@@ -5,6 +5,7 @@ pub mod ddl;
 pub mod explain;
 pub mod metadata;
 pub mod query;
+pub mod routines;
 pub mod sessions;
 pub mod triggers;
 
@@ -94,4 +95,42 @@ pub fn cell_i64(row: &[Value], i: usize) -> i64 {
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         })
         .unwrap_or(0)
+}
+
+/// OCI reports ORA-24344 after storing invalid PL/SQL. The catalog contains
+/// the actual compiler messages, in order, for this precise compilation unit.
+pub(crate) fn compilation_errors(
+    client: &Client,
+    owner: &str,
+    name: &str,
+    kind: &str,
+) -> Result<Option<String>, PluginError> {
+    let result = client.query(
+        "SELECT line, position, text FROM all_errors \
+         WHERE owner = :1 AND name = :2 AND type = :3 AND attribute = 'ERROR' \
+         ORDER BY sequence",
+        &[
+            serde_json::json!(owner),
+            serde_json::json!(name),
+            serde_json::json!(kind),
+        ],
+    )?;
+    if result.rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        result
+            .rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}:{} {}",
+                    cell_i64(row, 0),
+                    cell_i64(row, 1),
+                    row[2].as_str().unwrap_or_default().trim()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ))
 }

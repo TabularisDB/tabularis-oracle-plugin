@@ -157,7 +157,7 @@ Restart Tabularis (or toggle the plugin in Settings) and **Oracle** appears in t
 | Editor Stop and query time limit (Oracle 11gR2 and newer) | ✅ |
 | Manual commit in the SQL editor (Tabularis 0.38.0+) | ✅ |
 | Triggers (list, inspect, create, replace and drop) | ✅ |
-| PL/SQL packages, routine editing | Planned ([#42](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/42)) |
+| PL/SQL packages, overloads and routine editing | ✅ |
 | Materialized views in their own section | Planned ([#43](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/43)) |
 | Database-enforced read-only connections | Use a restricted Oracle account ([#44](https://github.com/TabularisDB/tabularis-oracle-plugin/issues/44)) |
 | Database users | Not planned for now |
@@ -182,7 +182,9 @@ Oracle has no `ON UPDATE` action on foreign keys, so the plugin does not offer i
 - Auto-commit is the default. In Manual commit, a tab keeps its own connection until Commit, Rollback or release. Closing a tab releases its connection and rolls back pending changes. The plugin checks transaction state with `SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID`, so the account needs access to that package. Oracle commits implicitly around DDL. A `COMMIT` inside PL/SQL also makes the changes permanent.
 - A batch runs in order on one connection and stops at the first error. Earlier successful statements remain in the transaction unless Oracle has already committed them.
 - Trigger edits use a single CREATE OR REPLACE statement. Oracle can store an invalid trigger and replace the previous definition even when compilation fails. The plugin reports the errors from ALL_ERRORS. An enabled invalid trigger can block the triggering statement until it is fixed or disabled. Reading the edit script requires access through DBMS_METADATA.
-- PL/SQL packages, routine editing and database-user management are not implemented yet.
+- Package members appear as `PACKAGE.MEMBER` under procedures or functions, with a signature for each overload. Viewing a member shows the package specification and body. Editing uses the whole compilation unit because Oracle cannot drop a member independently. Edit scripts require access to `DBMS_METADATA`. Running PL/SQL through the editor requires a host that preserves the final semicolon.
+- Generated calls use typed variables for `OUT` and `IN OUT` parameters. Scalar outputs are shown through `DBMS_OUTPUT`. The output marker at the beginning of the generated block requests this behavior. Cursor and complex object outputs require a custom script.
+- Database-user management is not implemented yet.
 - EXPLAIN ANALYZE requires read access to dynamic performance views.
 
 ### Read-only access
